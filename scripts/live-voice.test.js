@@ -22,7 +22,7 @@ class FakeWebSocket extends EventEmitter {
 }
 
 function harness(t, overrides = {}) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 0 });
   const socket = new FakeWebSocket();
   const events = { errors: [], audio: [], transcripts: [], usage: [], close: [], drop: [], ready: [] };
   let connection;
@@ -36,6 +36,7 @@ function harness(t, overrides = {}) {
     onTranscript: (event) => events.transcripts.push(event), onUsage: (event) => events.usage.push(event),
     onReady: (event) => events.ready.push(event), onClose: (event) => events.close.push(event),
     onInputDrop: (event) => events.drop.push(event),
+    inputClock: { now: () => Date.now(), setTimeout, clearTimeout },
     ...overrides,
   };
   const session = createLiveVoiceSession(options);
@@ -45,6 +46,44 @@ function harness(t, overrides = {}) {
     await closed;
   });
   return { socket, session, events, options, proxyAgent, get connection() { return connection; } };
+}
+
+class SimulatedInputClock {
+  constructor(oversleep = [0]) {
+    this.time = 0;
+    this.oversleep = oversleep;
+    this.timers = new Map();
+    this.sequence = 0;
+    this.fired = 0;
+  }
+  now() { return this.time; }
+  setTimeout(callback, delay) {
+    const id = ++this.sequence;
+    this.timers.set(id, { callback, at: this.time + delay });
+    return id;
+  }
+  clearTimeout(id) { this.timers.delete(id); }
+  nextTimer() {
+    return [...this.timers.entries()].sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+  }
+  fireAt(time, beforeTick) {
+    const next = this.nextTimer();
+    assert.ok(next, 'The input clock must have a scheduled callback');
+    this.time = time;
+    this.timers.delete(next[0]);
+    beforeTick?.(time);
+    this.fired += 1;
+    next[1].callback();
+  }
+  runUntil(end, beforeTick) {
+    while (this.timers.size) {
+      const next = this.nextTimer();
+      const fireAt = Math.max(this.time, next[1].at) + this.oversleep[this.fired % this.oversleep.length];
+      if (fireAt > end) break;
+      this.fireAt(fireAt, beforeTick);
+    }
+    this.time = Math.max(this.time, end);
+  }
 }
 
 async function ready(h) {
@@ -331,6 +370,184 @@ test('a delayed input tick emits one frame and schedules the next without catch-
   assert.equal(h.socket.sent.length, 2);
   t.mock.timers.tick(1);
   assert.equal(h.socket.sent.length, 3);
+});
+
+for (const profile of [
+  { name: 'variable jitter and callback cost', oversleep: [0.5, 1, 1.5, 2], cost: [0.5, 1, 1.5, 2], inputCost: 0.5 },
+  { name: 'constant 2ms oversleep and 2ms callback cost', oversleep: [2], cost: [2], inputCost: 0.5 },
+  { name: 'fractional 0.5ms oversleep and callback cost', oversleep: [0.5], cost: [0.5], inputCost: 0 },
+]) {
+  test(`five minutes of ${profile.name} do not accumulate PCM backlog or drops`, async (t) => {
+    const clock = new SimulatedInputClock(profile.oversleep);
+    const h = harness(t, { inputClock: clock });
+    await ready(h);
+    const duration = 300000;
+    let nextIncomingAt = 20;
+    let produced = 0;
+    let transmitted = 0;
+    let maxBacklog = 0;
+    let lastSentAt;
+    let minSpacing = Infinity;
+    const pcm = Buffer.alloc(960, 1);
+    const produceUntil = (at) => {
+      while (nextIncomingAt <= at) {
+        assert.equal(h.session.sendAudio(pcm), true);
+        produced += 1;
+        nextIncomingAt += 20;
+        maxBacklog = Math.max(maxBacklog, produced - transmitted);
+        clock.time += profile.inputCost;
+      }
+    };
+    const originalSend = h.socket.send.bind(h.socket);
+    h.socket.send = (payload, callback) => {
+      const event = JSON.parse(payload);
+      if (event.type !== 'session.input_audio.append') return originalSend(payload, callback);
+      assert.deepEqual(Buffer.from(event.audio, 'base64'), pcm);
+      if (lastSentAt !== undefined) minSpacing = Math.min(minSpacing, clock.now() - lastSentAt);
+      lastSentAt = clock.now();
+      clock.time += profile.cost[transmitted % profile.cost.length];
+      transmitted += 1;
+      callback?.();
+    };
+    clock.runUntil(duration, produceUntil);
+    produceUntil(duration);
+    assert.equal(produced, 15000);
+    assert.ok(transmitted >= produced - 1, `Only ${transmitted} of ${produced} frames transmitted`);
+    assert.ok(transmitted <= produced);
+    assert.ok(maxBacklog <= 2, `PCM backlog grew to ${maxBacklog} frames`);
+    assert.ok(minSpacing >= 10, `Input frames burst ${minSpacing}ms apart`);
+    assert.deepEqual(h.events.drop, []);
+    assert.deepEqual(h.events.errors, []);
+    t.diagnostic(`${transmitted}/${produced} frames; maximum backlog ${maxBacklog}; drops 0; minimum spacing ${minSpacing}ms`);
+  });
+}
+
+test('early fractional callbacks preserve PCM and wait for the absolute deadline', async (t) => {
+  const clock = new SimulatedInputClock();
+  const h = harness(t, { inputClock: clock });
+  await ready(h);
+  const frame = Buffer.alloc(960, 3);
+  h.session.sendAudio(frame);
+  clock.fireAt(19.5);
+  assert.equal(h.socket.sent.length, 1);
+  assert.equal(clock.timers.size, 1);
+  clock.fireAt(20.5);
+  assert.equal(h.socket.sent.length, 2);
+  assert.deepEqual(Buffer.from(h.socket.sent[1].audio, 'base64'), frame);
+});
+
+for (const lateness of [19, 20, 30, 40, 250]) {
+  test(`a ${lateness}ms pacing stall reanchors without catch-up frames`, async (t) => {
+    const clock = new SimulatedInputClock();
+    const h = harness(t, { inputClock: clock });
+    await ready(h);
+    h.session.sendAudio(Buffer.alloc(960 * 20, 1));
+    const resumedAt = 20 + lateness;
+    clock.fireAt(resumedAt);
+    assert.equal(h.socket.sent.length, 2);
+    assert.equal(clock.timers.size, 1);
+    assert.equal(clock.nextTimer()[1].at, resumedAt + 20);
+    clock.runUntil(resumedAt + 19);
+    assert.equal(h.socket.sent.length, 2);
+    clock.runUntil(resumedAt + 20);
+    assert.equal(h.socket.sent.length, 3);
+  });
+}
+
+test('slow send callbacks reanchor from post-send time instead of replaying missed slots', async (t) => {
+  const clock = new SimulatedInputClock();
+  const h = harness(t, { inputClock: clock });
+  await ready(h);
+  const originalSend = h.socket.send.bind(h.socket);
+  h.socket.send = (payload, callback) => {
+    originalSend(payload, callback);
+    if (JSON.parse(payload).type === 'session.input_audio.append') clock.time += 25;
+  };
+  clock.fireAt(20);
+  assert.equal(clock.now(), 45);
+  assert.equal(clock.nextTimer()[1].at, 65);
+  assert.equal(h.socket.sent.length, 2);
+});
+
+for (const action of ['close', 'fail']) {
+  test(`synchronous ${action} during an input send never schedules another pacing callback`, async (t) => {
+    const clock = new SimulatedInputClock();
+    const h = harness(t, { inputClock: clock });
+    await ready(h);
+    const originalSend = h.socket.send.bind(h.socket);
+    h.socket.send = (payload, callback) => {
+      if (JSON.parse(payload).type !== 'session.input_audio.append') return originalSend(payload, callback);
+      if (action === 'fail') callback(new Error('Synthetic send failure'));
+      else { originalSend(payload, callback); void h.session.close(); }
+    };
+    clock.fireAt(20);
+    assert.equal(clock.timers.size, 0);
+    assert.equal(h.session.sendAudio(Buffer.alloc(960)), false);
+    if (action === 'fail') assert.equal(h.events.errors[0].code, 'send_failed');
+    else assert.equal(h.socket.sent.at(-1).type, 'session.close');
+  });
+}
+
+test('genuine input overrun stays bounded and its notification can close the session safely', async (t) => {
+  const clock = new SimulatedInputClock();
+  const h = harness(t, { inputClock: clock });
+  await ready(h);
+  let droppedMs = 0;
+  let closing;
+  h.options.onInputDrop = (event) => {
+    h.events.drop.push(event);
+    droppedMs += event.milliseconds;
+    if (droppedMs >= 2000) closing = h.session.close();
+  };
+  assert.equal(h.session.sendAudio(Buffer.alloc(150 * 960, 1)), false);
+  assert.equal(droppedMs, 2500);
+  assert.equal(clock.timers.size, 0);
+  assert.equal(h.socket.sent.at(-1).type, 'session.close');
+  assert.equal(h.session.sendAudio(Buffer.alloc(960)), false);
+  h.socket.receive({ type: 'session.closed', usage: { seconds: 1 }, reason: 'close_requested' });
+  assert.equal((await closing).expected, true);
+  assert.equal(h.events.close.length, 1);
+});
+
+test('closing drains final captions and usage but never audio or tools before session.closed', async (t) => {
+  const order = [];
+  const h = harness(t, {
+    onTranscript: (event) => order.push(event.role + ':' + event.text),
+    onClose: () => order.push('closed'),
+    onToolCall: () => assert.fail('Closing must not execute a new tool'),
+  });
+  await ready(h);
+  const closing = h.session.close();
+  let finalized = false;
+  void closing.then(() => { finalized = true; });
+  h.socket.receive({ type: 'session.input_transcript.delta', delta: 'last user words', start_ms: 100, end_ms: 120 });
+  h.socket.receive({ type: 'session.output_transcript.delta', delta: 'last assistant words', start_ms: 110, end_ms: 140 });
+  h.socket.receive({ type: 'session.output_audio.delta', delta: Buffer.alloc(960).toString('base64') });
+  backend(h, functionCall());
+  backend(h, { type: 'response.completed', response: { id: 'resp_1' } });
+  h.socket.receive({ type: 'session.usage.updated', usage: { seconds: 5 } });
+  assert.equal(finalized, false);
+  assert.deepEqual(order, ['user:last user words', 'assistant:last assistant words']);
+  assert.deepEqual(h.events.audio, []);
+  assert.equal(h.socket.sent.some((event) => event.type === 'response.item.create'), false);
+  h.socket.receive({ type: 'session.closed', usage: { seconds: 6 }, reason: 'close_requested' });
+  await closing;
+  assert.equal(finalized, true);
+  assert.deepEqual(order, ['user:last user words', 'assistant:last assistant words', 'closed']);
+  assert.deepEqual(h.events.usage, [{ seconds: 5 }, { seconds: 6 }]);
+  h.socket.receive({ type: 'session.input_transcript.delta', delta: 'too late', start_ms: 140, end_ms: 160 });
+  assert.equal(order.length, 3);
+});
+
+test('caption drain stops after the graceful close timeout', async (t) => {
+  const h = harness(t, { gracefulCloseTimeout: 50 });
+  await ready(h);
+  const closing = h.session.close();
+  h.socket.receive({ type: 'session.input_transcript.delta', delta: 'before timeout', start_ms: 0, end_ms: 20 });
+  t.mock.timers.tick(50);
+  assert.equal((await closing).expected, false);
+  h.socket.receive({ type: 'session.input_transcript.delta', delta: 'after timeout', start_ms: 20, end_ms: 40 });
+  assert.deepEqual(h.events.transcripts.map((event) => event.text), ['before timeout']);
 });
 
 test('rejecting readiness fails closed without leaking a ready timer or socket', async (t) => {

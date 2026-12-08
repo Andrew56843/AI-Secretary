@@ -12,22 +12,85 @@ const MAX_TEXT_MESSAGE_LENGTH = 3900;
 const MAX_CAPTION_LENGTH = 900;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 export const TELEGRAM_DELIVERY_STALE_MS = 120_000;
+const MAX_PRECONNECT_ATTEMPTS = 2;
+const CONNECTOR_RETRY_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN", "ETIMEDOUT"]);
+const SAFE_ERROR_CODES = new Set([...CONNECTOR_RETRY_CODES, "ENOTFOUND", "EPIPE", "EPROTO", "ECONNABORTED", "EACCES", "ABORT_ERR", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_STREAM_PREMATURE_CLOSE", "ERR_SOCKET_CLOSED"]);
+const FAILURE_PHASES = new Set(["configuration", "connect", "request", "timeout", "response", "response_aborted", "response_error", "response_oversized", "response_json", "telegram", "send", "claim", "persistence"]);
+
+type TelegramFailureDiagnostics = {
+  phase: string;
+  method?: string;
+  httpStatus?: number;
+  telegramErrorCode?: number;
+  errorCode?: string;
+  attempt?: number;
+  socketAssigned?: boolean;
+  requestFinished?: boolean;
+  responseStarted?: boolean;
+};
+
+type TelegramSendReceipt = { messageId?: number };
+type TelegramTranscriptSender = (chatId: string, callLogId: string, message: string) => Promise<TelegramSendReceipt | void>;
 
 export class TelegramDeliveryError extends Error {
-  constructor(readonly outcome: "FAILED" | "UNKNOWN", message: string) {
+  constructor(
+    readonly outcome: "FAILED" | "UNKNOWN",
+    message: string,
+    readonly diagnostics: TelegramFailureDiagnostics = { phase: "send" },
+    readonly retryableBeforeSend = false
+  ) {
     super(message);
   }
 }
 
 type TelegramApiResponse = {
   ok?: boolean;
-  description?: string;
+  error_code?: number;
+  result?: { message_id?: number };
 };
 
 type TelegramHttpResponse = {
   statusCode: number;
   payload: TelegramApiResponse;
+  diagnostics: TelegramFailureDiagnostics;
 };
+
+function safeErrorCode(error: unknown) {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return typeof code === "string" && SAFE_ERROR_CODES.has(code) ? code : undefined;
+}
+
+function safeHttpCode(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+}
+
+function safeIdentifier(value: unknown) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(value) ? value : undefined;
+}
+
+function logTelegramFailure(error: unknown, context: { callLogId?: string; deliveryId?: string } = {}, retrying = false) {
+  const details = error instanceof TelegramDeliveryError ? error.diagnostics : { phase: "send" };
+  const diagnostic: Record<string, string | number | boolean> = {
+    phase: FAILURE_PHASES.has(details.phase) ? details.phase : "send",
+    outcome: error instanceof TelegramDeliveryError && error.outcome === "FAILED" ? "FAILED" : "UNKNOWN"
+  };
+  if (details.method === "sendMessage" || details.method === "sendDocument") diagnostic.method = details.method;
+  for (const key of ["httpStatus", "telegramErrorCode"] as const) {
+    const value = safeHttpCode(details[key]);
+    if (value !== undefined) diagnostic[key] = value;
+  }
+  const errorCode = details.errorCode && SAFE_ERROR_CODES.has(details.errorCode) ? details.errorCode : safeErrorCode(error);
+  if (errorCode) diagnostic.errorCode = errorCode;
+  if (Number.isInteger(details.attempt) && details.attempt! >= 1 && details.attempt! <= MAX_PRECONNECT_ATTEMPTS) diagnostic.attempt = details.attempt!;
+  for (const key of ["socketAssigned", "requestFinished", "responseStarted"] as const) {
+    if (typeof details[key] === "boolean") diagnostic[key] = details[key]!;
+  }
+  for (const key of ["callLogId", "deliveryId"] as const) {
+    const value = context[key] && safeIdentifier(context[key]!);
+    if (value) diagnostic[key] = value;
+  }
+  console.warn(retrying ? "[TELEGRAM] retrying before send" : "[TELEGRAM] delivery failed", diagnostic);
+}
 
 type TelegramTargetInput = {
   chatId?: string | null;
@@ -97,23 +160,39 @@ function createTelegramProxyAgent(proxyUrl: string) {
 
 const telegramProxyAgent = env.TELEGRAM_PROXY_URL ? createTelegramProxyAgent(env.TELEGRAM_PROXY_URL) : undefined;
 
-function requestTelegram(method: string, body: Buffer, contentType: string): Promise<TelegramHttpResponse> {
+function requestTelegramAttempt(method: string, body: Buffer, contentType: string, attempt: number): Promise<TelegramHttpResponse> {
   if (!env.TELEGRAM_BOT_TOKEN) {
-    return Promise.reject(new TelegramDeliveryError("FAILED", "Telegram bot is not configured"));
+    return Promise.reject(new TelegramDeliveryError("FAILED", "Telegram bot is not configured", { phase: "configuration", method, attempt }));
   }
 
   const url = new URL(`${TELEGRAM_API_URL}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`);
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let socketAssigned = false;
+    let requestFinished = false;
+    let responseStarted = false;
+    let httpStatus: number | undefined;
+    let request: http.ClientRequest | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
-    const fail = () => {
+    const diagnostics = (phase: string, error?: unknown): TelegramFailureDiagnostics => ({
+      phase, method, attempt, socketAssigned, requestFinished, responseStarted,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(safeErrorCode(error) ? { errorCode: safeErrorCode(error) } : {})
+    });
+    const fail = (phase: string, error?: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
-      reject(new TelegramDeliveryError("UNKNOWN", "Telegram delivery result is unknown; automatic resend is disabled"));
+      socketAssigned ||= Boolean(request?.socket);
+      requestFinished ||= request?.writableFinished === true;
+      const code = safeErrorCode(error);
+      const retryable = phase === "connect" && !socketAssigned && !requestFinished && !responseStarted && Boolean(code && CONNECTOR_RETRY_CODES.has(code));
+      request?.destroy();
+      reject(new TelegramDeliveryError("UNKNOWN", "Telegram delivery result is unknown; automatic resend is disabled", diagnostics(phase, error), retryable));
     };
-    const request = https.request(
+    try {
+      request = https.request(
       url,
       {
         method: "POST",
@@ -125,17 +204,19 @@ function requestTelegram(method: string, body: Buffer, contentType: string): Pro
         timeout: 30_000
       },
       (response) => {
+        responseStarted = true;
+        httpStatus = safeHttpCode(response.statusCode);
         const chunks: Buffer[] = [];
         let size = 0;
         response.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > MAX_RESPONSE_BYTES) {
-            fail();
+            fail("response_oversized");
             response.destroy();
           } else chunks.push(chunk);
         });
-        response.on("aborted", fail);
-        response.on("error", fail);
+        response.on("aborted", () => fail("response_aborted"));
+        response.on("error", (error) => fail("response_error", error));
         response.on("end", () => {
           if (settled) return;
           const responseText = Buffer.concat(chunks).toString("utf8");
@@ -143,29 +224,51 @@ function requestTelegram(method: string, body: Buffer, contentType: string): Pro
           try {
             payload = responseText ? (JSON.parse(responseText) as TelegramApiResponse) : {};
           } catch {
-            fail();
+            fail("response_json");
             return;
           }
           settled = true;
           clearTimeout(deadline);
-          resolve({ statusCode: response.statusCode ?? 0, payload });
+          resolve({ statusCode: response.statusCode ?? 0, payload, diagnostics: diagnostics("telegram") });
         });
       }
     );
 
-    deadline = setTimeout(() => { fail(); request.destroy(); }, 30_000);
-    request.on("timeout", () => { fail(); request.destroy(); });
-    request.on("error", fail);
-    request.end(body);
+      deadline = setTimeout(() => { fail("timeout"); request?.destroy(); }, 30_000);
+      request.on("socket", () => { socketAssigned = true; });
+      request.on("finish", () => { requestFinished = true; });
+      request.on("timeout", () => { fail("timeout"); request?.destroy(); });
+      request.on("error", (error) => fail(socketAssigned || requestFinished || responseStarted ? "request" : "connect", error));
+      request.end(body);
+    } catch (error) {
+      fail(socketAssigned || requestFinished || responseStarted ? "request" : "connect", error);
+      request?.destroy();
+    }
   });
 }
 
-function requireTelegramSuccess({ statusCode, payload }: TelegramHttpResponse) {
-  if (statusCode >= 200 && statusCode < 300 && payload?.ok === true) return;
+async function requestTelegram(method: string, body: Buffer, contentType: string) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await requestTelegramAttempt(method, body, contentType, attempt);
+    } catch (error) {
+      if (attempt >= MAX_PRECONNECT_ATTEMPTS || !(error instanceof TelegramDeliveryError) || !error.retryableBeforeSend) throw error;
+      logTelegramFailure(error, {}, true);
+    }
+  }
+}
+
+function requireTelegramSuccess({ statusCode, payload, diagnostics }: TelegramHttpResponse): TelegramSendReceipt {
+  if (statusCode >= 200 && statusCode < 300 && payload?.ok === true) {
+    const messageId = payload.result?.message_id;
+    return Number.isSafeInteger(messageId) && messageId! > 0 ? { messageId } : {};
+  }
   const rejected = payload?.ok === false && statusCode >= 200 && statusCode < 500;
   throw new TelegramDeliveryError(rejected ? "FAILED" : "UNKNOWN", rejected
     ? "Telegram rejected the delivery"
-    : "Telegram delivery result is unknown; automatic resend is disabled");
+    : "Telegram delivery result is unknown; automatic resend is disabled", {
+    ...diagnostics, httpStatus: statusCode, telegramErrorCode: safeHttpCode(payload?.error_code)
+  });
 }
 
 function multipartTextField(boundary: string, name: string, value: string) {
@@ -179,7 +282,7 @@ function multipartTextField(boundary: string, name: string, value: string) {
 
 async function postTelegramJson(method: string, body: Record<string, unknown>) {
   const requestBody = Buffer.from(JSON.stringify(body), "utf8");
-  requireTelegramSuccess(await requestTelegram(method, requestBody, "application/json"));
+  return requireTelegramSuccess(await requestTelegram(method, requestBody, "application/json"));
 }
 
 async function postTelegramDocument(chatId: string, message: string, fileName: string) {
@@ -203,7 +306,7 @@ async function postTelegramDocument(chatId: string, message: string, fileName: s
     Buffer.from(message, "utf8"),
     Buffer.from(`\r\n--${boundary}--\r\n`, "utf8")
   ]);
-  requireTelegramSuccess(await requestTelegram(
+  return requireTelegramSuccess(await requestTelegram(
     "sendDocument",
     requestBody,
     `multipart/form-data; boundary=${boundary}`
@@ -212,18 +315,48 @@ async function postTelegramDocument(chatId: string, message: string, fileName: s
 
 async function sendTelegramTranscript(chatId: string, callLogId: string, message: string) {
   if (message.length <= MAX_TEXT_MESSAGE_LENGTH) {
-    await postTelegramJson("sendMessage", {
+    return postTelegramJson("sendMessage", {
       chat_id: chatId,
       text: message,
       disable_web_page_preview: true
     });
-    return;
   }
 
-  await postTelegramDocument(chatId, message, `call-${callLogId}.txt`);
+  return postTelegramDocument(chatId, message, `call-${callLogId}.txt`);
 }
 
-export async function deliverTelegramTranscript(callLogId: string, send = sendTelegramTranscript) {
+type TelegramClaim = { deliveryId: string; claimToken: string; target: string; message: string };
+
+async function completeTelegramClaim(callLogId: string, claim: TelegramClaim, send: TelegramTranscriptSender, manual = false) {
+  let status: TranscriptDeliveryStatus = TranscriptDeliveryStatus.SENT;
+  let payloadPreview = manual ? "Manual retry acknowledged; Telegram accepted this attempt" : claim.message.slice(0, 700);
+  let messageId: number | undefined;
+  try {
+    const receipt = await send(claim.target, callLogId, claim.message);
+    if (receipt && Number.isSafeInteger(receipt.messageId) && receipt.messageId! > 0) messageId = receipt.messageId;
+  } catch (error) {
+    status = error instanceof TelegramDeliveryError && error.outcome === "FAILED"
+      ? TranscriptDeliveryStatus.FAILED : TranscriptDeliveryStatus.UNKNOWN;
+    payloadPreview = status === TranscriptDeliveryStatus.FAILED ? "Telegram rejected the delivery"
+      : "Telegram delivery result is unknown; automatic resend is disabled";
+    logTelegramFailure(error, { callLogId, deliveryId: claim.deliveryId });
+  }
+  try {
+    const completed = await prisma.transcriptDelivery.updateMany({
+      where: { id: claim.deliveryId, claimToken: claim.claimToken, status: TranscriptDeliveryStatus.SENDING },
+      data: { status, claimToken: null, payloadPreview }
+    });
+    if (completed.count !== 1) throw new Error("Unconfirmed delivery claim");
+  } catch {
+    logTelegramFailure(new TelegramDeliveryError("UNKNOWN", "Delivery completion was not confirmed", { phase: "persistence" }), {
+      callLogId, deliveryId: claim.deliveryId
+    });
+    throw new Error("TELEGRAM_DELIVERY_COMPLETION_NOT_CONFIRMED");
+  }
+  return { deliveryId: claim.deliveryId, status, ...(messageId !== undefined ? { messageId } : {}) };
+}
+
+export async function deliverTelegramTranscript(callLogId: string, send: TelegramTranscriptSender = sendTelegramTranscript) {
   // Serialize every historical delivery row for this call; never keep the transaction open during HTTP.
   const claim = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('callsec:telegram-transcript'), hashtext(${callLogId}))`;
@@ -283,6 +416,7 @@ export async function deliverTelegramTranscript(callLogId: string, send = sendTe
       failure = "Telegram bot is not configured";
     }
     if (failure) {
+      logTelegramFailure(new TelegramDeliveryError("FAILED", failure, { phase: "configuration" }), { callLogId, deliveryId: delivery.id });
       await tx.transcriptDelivery.updateMany({
         where: { id: delivery.id, status: TranscriptDeliveryStatus.PENDING },
         data: { status: TranscriptDeliveryStatus.FAILED, target, payloadPreview: failure }
@@ -303,30 +437,82 @@ export async function deliverTelegramTranscript(callLogId: string, send = sendTe
     return claimed.count === 1 ? { deliveryId: delivery.id, claimToken, target: target!, message } : null;
   });
 
-  if (claim) {
-    let status: TranscriptDeliveryStatus = TranscriptDeliveryStatus.SENT;
-    let payloadPreview = claim.message.slice(0, 700);
-    try {
-      await send(claim.target, callLogId, claim.message);
-    } catch (error) {
-      status = error instanceof TelegramDeliveryError && error.outcome === "FAILED"
-        ? TranscriptDeliveryStatus.FAILED : TranscriptDeliveryStatus.UNKNOWN;
-      payloadPreview = status === TranscriptDeliveryStatus.FAILED ? "Telegram rejected the delivery"
-        : "Telegram delivery result is unknown; automatic resend is disabled";
-    }
-    // A persistence error must leave SENDING intact: Telegram may already have accepted the message.
-    await prisma.transcriptDelivery.updateMany({
-      where: { id: claim.deliveryId, claimToken: claim.claimToken, status: TranscriptDeliveryStatus.SENDING },
-      data: {
-        status,
-        claimToken: null,
-        payloadPreview
-      }
-    });
-  }
+  if (claim) await completeTelegramClaim(callLogId, claim, send);
 
   return prisma.callLog.findUnique({
     where: { id: callLogId },
     include: { transcriptDeliveries: true }
   });
+}
+
+class TelegramManualRetryGuardError extends Error {}
+
+function rejectManualRetry(reason: string): never {
+  throw new TelegramManualRetryGuardError(`TELEGRAM_MANUAL_RETRY_${reason}`);
+}
+
+export async function retryUnknownTelegramTranscript(input: {
+  callLogId: string;
+  previousDeliveryId: string;
+  expectedUserId: string;
+  ackPossibleDuplicate: true;
+}, send: TelegramTranscriptSender = sendTelegramTranscript) {
+  if (!input || input.ackPossibleDuplicate !== true) rejectManualRetry("ACK_REQUIRED");
+  if (!safeIdentifier(input.callLogId) || !safeIdentifier(input.previousDeliveryId) || !safeIdentifier(input.expectedUserId)) rejectManualRetry("INVALID_SCOPE");
+  let claim: TelegramClaim;
+  try {
+    claim = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('callsec:telegram-transcript'), hashtext(${input.callLogId}))`;
+      const log = await tx.callLog.findUnique({
+        where: { id: input.callLogId },
+        include: {
+          transcriptDeliveries: {
+            where: { channel: TranscriptChannel.TELEGRAM },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+          },
+          assistantProfile: {
+            select: {
+              userId: true,
+              user: { select: { telegramAccount: { select: { status: true, chatId: true } } } }
+            }
+          }
+        }
+      });
+      if (!log) rejectManualRetry("CALL_NOT_FOUND");
+      const previous = log.transcriptDeliveries.find((row) => row.id === input.previousDeliveryId);
+      if (log.assistantProfile.userId !== input.expectedUserId || (previous && previous.userId !== input.expectedUserId)) rejectManualRetry("OWNER_MISMATCH");
+      if (log.transcriptDeliveries.some((row) => row.id.startsWith("telegram-manual-") || row.status === TranscriptDeliveryStatus.SENDING || row.status === TranscriptDeliveryStatus.SENT)) {
+        rejectManualRetry("ATTEMPT_ALREADY_EXISTS");
+      }
+      if (!previous || previous.callLogId !== input.callLogId || previous.id !== log.transcriptDeliveries[0]?.id || previous.status !== TranscriptDeliveryStatus.UNKNOWN || previous.channel !== TranscriptChannel.TELEGRAM) {
+        rejectManualRetry("PREVIOUS_DELIVERY_MISMATCH");
+      }
+      const telegram = log.assistantProfile.user.telegramAccount;
+      const target = buildTelegramTarget(telegram);
+      if (telegram?.status !== "CONNECTED" || !target || target !== previous.target) rejectManualRetry("TARGET_CHANGED");
+      if (!log.transcript?.trim()) rejectManualRetry("TRANSCRIPT_EMPTY");
+      if (!env.TELEGRAM_BOT_TOKEN) rejectManualRetry("BOT_NOT_CONFIGURED");
+      const deliveryId = `telegram-manual-${previous.id}`;
+      const claimToken = randomBytes(24).toString("hex");
+      await tx.transcriptDelivery.create({
+        data: {
+          id: deliveryId,
+          userId: input.expectedUserId,
+          callLogId: input.callLogId,
+          channel: TranscriptChannel.TELEGRAM,
+          status: TranscriptDeliveryStatus.SENDING,
+          target,
+          claimToken,
+          claimedAt: new Date(),
+          payloadPreview: `Manual retry acknowledged for previous delivery ${previous.id}`
+        }
+      });
+      return { deliveryId, claimToken, target, message: buildTranscriptMessage(log) };
+    });
+  } catch (error) {
+    if (error instanceof TelegramManualRetryGuardError) throw error;
+    logTelegramFailure(new TelegramDeliveryError("UNKNOWN", "Manual retry claim failed", { phase: "claim", errorCode: safeErrorCode(error) }), { callLogId: input.callLogId });
+    throw new Error("TELEGRAM_MANUAL_RETRY_CLAIM_FAILED");
+  }
+  return completeTelegramClaim(input.callLogId, claim, send, true);
 }

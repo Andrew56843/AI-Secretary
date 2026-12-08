@@ -249,6 +249,22 @@ The migrations do not delete, merge or rewrite historical delivery records.
 Back up the database and deploy all matching code together; do not roll back
 only the API against rows using the new delivery states.
 
+Live audio pacing uses monotonic deadlines rather than recursively delaying each
+frame. Native transcript deltas retain their whitespace and source timestamps;
+they are assembled after the final Live caption drain, not split by a polling
+timer. Live calls use the native speaker roles and caller-only audio recovery,
+not mixed-recording diarization. Technical Live transfers require the profile's
+stalemate rule; completion transfers require its completion rule. The explicit
+one-second time-limit forwarding behavior remains unchanged.
+
+Telegram transport diagnostics log only safe status codes and phases. A single
+retry is allowed only for a proven pre-socket connector failure. Ambiguous sends
+remain terminal. An operator-approved resend can use the internal
+`retryUnknownTelegramTranscript` export with the exact call, prior UNKNOWN row,
+expected owner and `ackPossibleDuplicate: true`. It creates a separate audited
+attempt and never resets the old row. Query that attempt after an interrupted
+operator session; do not issue another send or change delivery states manually.
+
 The optional real-PostgreSQL regression suite requires an explicitly isolated
 localhost database whose name ends in `_test`. Apply migrations there using its
 explicit `DATABASE_URL`, then set `CALLSEC_INTEGRATION_DATABASE_URL` to the same

@@ -1,6 +1,7 @@
 'use strict';
 
 const WebSocket = require('ws');
+const { performance } = require('node:perf_hooks');
 
 const LIVE_URL = 'wss://api.openai.com/v1/live/sessions';
 const PCM_BYTES_PER_SECOND = 24000 * 2;
@@ -14,6 +15,10 @@ function createLiveVoiceSession(options = {}) {
   const maxBufferedAmount = positiveInteger(options.maxBufferedAmount, 256000);
   const maxOutputAudioBytes = positiveInteger(options.maxOutputAudioBytes, PCM_BYTES_PER_SECOND * 2);
   const maxInputBytes = Math.min(25, positiveInteger(options.maxInputFrames, 25)) * 960;
+  const inputClock = options.inputClock || { now: () => performance.now(), setTimeout, clearTimeout };
+  if (typeof inputClock.now !== 'function' || typeof inputClock.setTimeout !== 'function' || typeof inputClock.clearTimeout !== 'function') {
+    throw new Error('Live input clock requires now, setTimeout and clearTimeout');
+  }
   const tools = (options.tools || []).map(convertTool);
   const allowedTools = new Set(tools.map((tool) => tool.name));
   const factory = options.webSocketFactory || ((url, config) => new WebSocket(url, config));
@@ -81,7 +86,7 @@ function createLiveVoiceSession(options = {}) {
     state = 'closed';
     clearTimeout(startTimer);
     clearTimeout(closeTimer);
-    clearTimeout(inputTimer);
+    inputClock.clearTimeout(inputTimer);
     inputBuffer = Buffer.alloc(0);
     batches.clear();
     pendingDelegations.clear();
@@ -318,15 +323,24 @@ function createLiveVoiceSession(options = {}) {
       const resolve = resolveStart;
       const reject = rejectStart;
       resolveStart = rejectStart = undefined;
-      // Keep the Live clock advancing through silence; never burst delayed microphone frames.
+      // Absolute deadlines absorb normal timer/send overhead; reanchor after a stall without bursts.
+      let nextInputAt = inputClock.now() + 20;
+      const scheduleInput = () => {
+        inputTimer = inputClock.setTimeout(inputTick, Math.max(1, Math.ceil(nextInputAt - inputClock.now())));
+      };
       const inputTick = () => {
         if (state !== 'ready') return;
+        if (inputClock.now() < nextInputAt) return scheduleInput();
         const frame = inputBuffer.length >= 960 ? inputBuffer.subarray(0, 960) : Buffer.alloc(960);
         if (inputBuffer.length >= 960) inputBuffer = inputBuffer.subarray(960);
         send({ type: 'session.input_audio.append', audio: frame.toString('base64') });
-        if (state === 'ready') inputTimer = setTimeout(inputTick, 20);
+        if (state !== 'ready') return;
+        nextInputAt += 20;
+        const now = inputClock.now();
+        if (nextInputAt - now < 10) nextInputAt = now + 20;
+        scheduleInput();
       };
-      inputTimer = setTimeout(inputTick, 20);
+      scheduleInput();
       const accepted = notify('onReady', event.session);
       if (accepted !== false && state === 'ready') resolve?.(event.session);
       else {
@@ -338,6 +352,13 @@ function createLiveVoiceSession(options = {}) {
     }
     if (event.type === 'session.usage.updated') {
       notify('onUsage', event.usage);
+      return;
+    }
+    if ((state === 'ready' || state === 'closing') && (event.type === 'session.input_transcript.delta' || event.type === 'session.output_transcript.delta')) {
+      if (typeof event.delta !== 'string' || !Number.isFinite(event.start_ms) || !Number.isFinite(event.end_ms) || event.start_ms < 0 || event.end_ms < event.start_ms) {
+        return fail(errorFor('invalid_transcript', 'Live returned an invalid transcript fragment'));
+      }
+      notify('onTranscript', { role: event.type === 'session.input_transcript.delta' ? 'user' : 'assistant', text: event.delta, startMs: event.start_ms, endMs: event.end_ms });
       return;
     }
     if (state !== 'ready') return;
@@ -353,11 +374,6 @@ function createLiveVoiceSession(options = {}) {
       const audio = Buffer.from(event.delta, 'base64');
       if (audio.length % 2 || audio.length > maxOutputAudioBytes) return fail(errorFor('invalid_audio', 'Live returned invalid PCM sample framing'));
       if (notify('onAudio', audio) === false && state === 'ready') fail(errorFor('playout_backpressure', 'Live audio player rejected output'));
-    } else if (event.type === 'session.input_transcript.delta' || event.type === 'session.output_transcript.delta') {
-      if (typeof event.delta !== 'string' || !Number.isFinite(event.start_ms) || !Number.isFinite(event.end_ms) || event.start_ms < 0 || event.end_ms < event.start_ms) {
-        return fail(errorFor('invalid_transcript', 'Live returned an invalid transcript fragment'));
-      }
-      notify('onTranscript', { role: event.type === 'session.input_transcript.delta' ? 'user' : 'assistant', text: event.delta, startMs: event.start_ms, endMs: event.end_ms });
     } else if (event.type === 'response.event') onBackendEvent(event);
   }
 
@@ -417,7 +433,7 @@ function createLiveVoiceSession(options = {}) {
     const wasReady = state === 'ready';
     state = 'closing';
     clearTimeout(startTimer);
-    clearTimeout(inputTimer);
+    inputClock.clearTimeout(inputTimer);
     inputBuffer = Buffer.alloc(0);
     batches.clear();
     if (!wasReady || socket?.readyState !== WebSocket.OPEN) {

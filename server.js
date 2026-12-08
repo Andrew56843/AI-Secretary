@@ -36,6 +36,8 @@ const { createDownsampler24kTo8k } = require('./audio-resampling');
 const { getDueFrameCount, getNextTickDelayMs } = require('./audio-playout');
 const { createLiveVoiceSession } = require('./live-voice');
 const { createLiveCallState } = require('./live-call-state');
+const { createLiveTranscript } = require('./live-transcript');
+const { canForwardCall } = require('./voice-forwarding');
 
 const DEFAULT_ASTERISK_OUTGOING_DIR = process.env.ASTERISK_OUTGOING_DIR || '/var/spool/asterisk/outgoing';
 const primaryVoiceModel = process.env.VOICE_PRIMARY_MODEL || 'gpt-live-1.1';
@@ -1132,7 +1134,7 @@ async function buildProcessedCallLog(rawLog, callInfo = {}) {
         callInfo.transcriptionPrompt || DEFAULT_TRANSCRIPTION_PROMPT
       )
       : Promise.resolve('');
-  const diarizationTask = CONFIG.postCallDiarizationEnabled && callInfo.conversationWavPath
+  const diarizationTask = !callInfo.nativeLiveTranscript && CONFIG.postCallDiarizationEnabled && callInfo.conversationWavPath
       ? openAiTranscribeDiarizedWav(
         callInfo.conversationWavPath,
         CONFIG.postCallDiarizationTimeoutMs
@@ -2285,11 +2287,15 @@ const audioServer = net.createServer((socket) => {
   let ws = null;
   let liveSession = null;
   let liveCallState = null;
+  let liveTranscript = null;
+  let liveTranscriptPending = [];
+  let liveTranscriptFinalized = false;
   let liveStateTimer = null;
   let livePendingActions = 0;
   let liveAudiblePlaybackUntil = 0;
   let liveFailureHandled = false;
   let liveInputDroppedMs = 0;
+  let liveRecentInputLoss = [];
   let sessionReady = false;
   let responseActive = false;
   let cancelRequested = false;
@@ -2334,6 +2340,28 @@ const audioServer = net.createServer((socket) => {
 
   function isLiveCall() {
     return clientCfg.realtimeModel === 'gpt-live-1.1';
+  }
+
+  function flushLiveTranscriptLog() {
+    if (!transcriptPath || !liveTranscriptPending.length) return;
+    try {
+      fs.appendFileSync(transcriptPath, liveTranscriptPending.map((event) => JSON.stringify(event)).join('\n') + '\n', 'utf8');
+      liveTranscriptPending = [];
+    } catch (err) {
+      summary.logs.liveTranscriptWriteError = String(err?.code || 'WRITE_FAILED');
+      logErr('[POSTCALL]', 'could not persist native Live transcript fragments');
+    }
+  }
+
+  function finishLiveTranscript() {
+    if (!liveTranscript || liveTranscriptFinalized) return;
+    flushLiveTranscriptLog();
+    totalTextSpeech = liveTranscript.toText();
+    const turns = liveTranscript.getTurns();
+    summary.turns.user = turns.filter((turn) => turn.role === 'user').length;
+    summary.turns.assistant = turns.filter((turn) => turn.role === 'assistant').length;
+    summary.logs.liveTranscript = liveTranscript.stats();
+    liveTranscriptFinalized = true;
   }
 
   const summary = {
@@ -2720,7 +2748,8 @@ const audioServer = net.createServer((socket) => {
       fs.writeFileSync(realtimeTranscriptTextPath, realtimeText + '\n', 'utf8');
     }
 
-    if (rawStats.userTurns === 0 || rawStats.turns < CONFIG.postCallLogMinRawTurns) {
+    const canRecoverLiveCallerAudio = isLiveCall() && summary.callerFrames > 0 && sessionDir && summary.recordings.caller;
+    if ((rawStats.userTurns === 0 || rawStats.turns < CONFIG.postCallLogMinRawTurns) && !canRecoverLiveCallerAudio) {
       summary.logs.processedStatus = 'skipped';
       summary.logs.processedError = `not enough realtime transcript turns: user=${rawStats.userTurns}, assistant=${rawStats.assistantTurns}`;
       summary.logs.processedAt = nowIso();
@@ -2741,6 +2770,7 @@ const audioServer = net.createServer((socket) => {
       greetingText: clientCfg.greetingText,
       instructions: clientCfg.instructions,
       transcriptionPrompt: clientCfg.transcriptionPrompt,
+      nativeLiveTranscript: isLiveCall(),
       callerWavPath: sessionDir && summary.recordings.caller
           ? path.join(sessionDir, summary.recordings.caller)
           : null,
@@ -3162,7 +3192,7 @@ const audioServer = net.createServer((socket) => {
         callUuid: uuidHex || undefined,
         customerPhone: meta?.callerId || '',
         direction: clientCfg.direction || meta?.direction || 'INBOUND',
-        transcript: totalTextSpeech.slice(-30_000),
+        transcript: (isLiveCall() && liveTranscript ? liveTranscript.toText() : totalTextSpeech).slice(-30_000),
         action: args,
       });
 
@@ -3193,8 +3223,7 @@ const audioServer = net.createServer((socket) => {
     callTiming.finish(ts());
     summary.closeReason = closeReason;
     if (liveStateTimer) clearInterval(liveStateTimer);
-    liveCallState?.stop();
-    liveSession?.close().catch((err) => logErr('[LIVE]', `finalization failed: ${err.message}`));
+    const liveDrain = liveSession?.close().catch((err) => logErr('[LIVE]', `finalization failed: ${err.message}`));
 
     clearOutboundAudio('cleanup');
 
@@ -3240,16 +3269,20 @@ const audioServer = net.createServer((socket) => {
       });
     }
 
-    if (!skipFinalCallLog) {
-      const finalizeTimer = setTimeout(() => {
-        const finalRawLog = totalTextSpeech;
-        totalTextSpeech = "";
-        sendFinalCallLog(finalRawLog);
-      }, Math.max(0, CONFIG.postCallLogFinalizeDelayMs));
-      finalizeTimer.unref?.();
-    } else {
-      log('[POSTCALL]', `skipped final log: ${closeReason}`);
-    }
+    Promise.resolve(liveDrain).then(() => {
+      finishLiveTranscript();
+      liveCallState?.stop();
+      if (!skipFinalCallLog) {
+        const finalizeTimer = setTimeout(() => {
+          const finalRawLog = totalTextSpeech;
+          totalTextSpeech = "";
+          sendFinalCallLog(finalRawLog);
+        }, Math.max(0, CONFIG.postCallLogFinalizeDelayMs));
+        finalizeTimer.unref?.();
+      } else {
+        log('[POSTCALL]', `skipped final log: ${closeReason}`);
+      }
+    }).catch((err) => logErr('[POSTCALL]', `transcript finalization failed: ${String(err?.message || err)}`));
 
     if (sessionDir) {
       log('[CALL]', `saved ${sessionDir}`);
@@ -3264,12 +3297,16 @@ const audioServer = net.createServer((socket) => {
       return;
     }
     const runtimeInstructions = buildSessionUpdate(clientCfg, meta).session.instructions;
+    const transferPolicy = [
+      `Transfer policy: on confirmed completion=${canForwardCall(clientCfg, 'completion')}; on logical stalemate=${canForwardCall(clientCfg, 'stalemate')}; explicit human request=${canForwardCall(clientCfg, 'explicit_human')}.`,
+      'A question about the author, AI, or a demonstration is not itself a request to transfer. Never invent a customer request for a human.',
+    ].join(' ');
     const tools = isCalendarToolEnabled(clientCfg) ? [buildCalendarToolDefinition()] : [];
     if (clientCfg.forwardingEnabled === true && meta?.platformProfile?.forwardingEnabled === true) {
       tools.push({
         type: 'function', name: 'callsec_transfer_to_human',
         description: 'Transfer this call to its authorized owner only when the caller explicitly requests a human or the profile explicitly requires a transfer.',
-        parameters: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'], additionalProperties: false },
+        parameters: { type: 'object', properties: { reason: { type: 'string', enum: ['explicit_human', 'completion', 'stalemate'] } }, required: ['reason'], additionalProperties: false },
       });
     }
     tools.push({
@@ -3277,25 +3314,22 @@ const audioServer = net.createServer((socket) => {
       description: 'Request call completion only after the caller confirms that all questions are resolved or explicitly asks to end the call. The voice assistant must then say goodbye before the application disconnects.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
     });
+    liveTranscript = createLiveTranscript();
     liveCallState = createLiveCallState({
       isFinalText: isAssistantFinalText,
-      onTranscript(role, text) {
-        if (role === 'assistant') {
-          commitAssistantTranscript(text, { source: 'live' });
-        } else {
-          summary.turns.user += 1;
-          totalTextSpeech += '\nUser: ' + text;
-          log('[ASR]', text);
-          pushTranscript('user', text, { source: 'live' });
-        }
-      },
       onFinish(reason) {
-        if (!closed) requestCallHangup(reason, { skipFinalLog: false });
+        if (closed) return;
+        if (canForwardCall(clientCfg, 'completion')) {
+          clearOutboundAudio('live_completed_transfer');
+          redirectCallToMobile('live_completed_transfer');
+        }
+        if (!redirectRequested) requestCallHangup(reason, { skipFinalLog: false });
       },
     });
     liveStateTimer = setInterval(() => {
       if (closed) return;
       liveCallState.flush();
+      flushLiveTranscriptLog();
       liveCallState.tick({ playbackUntil: liveAudiblePlaybackUntil, backendPending: livePendingActions > 0 || liveSession?.backendPending === true });
     }, 1000);
     liveStateTimer.unref?.();
@@ -3304,7 +3338,7 @@ const audioServer = net.createServer((socket) => {
       liveFailureHandled = true;
       sessionReady = false;
       clearOutboundAudio(reason);
-      if (clientCfg.forwardingEnabled === true) redirectCallToMobile(reason);
+      if (canForwardCall(clientCfg, 'technical')) redirectCallToMobile(reason);
       if (!redirectRequested) requestCallHangup(reason, { skipFinalLog: false });
       liveSession?.close().catch(() => {});
     };
@@ -3315,10 +3349,12 @@ const audioServer = net.createServer((socket) => {
       backendModel: CONFIG.liveBackendModel,
       startHandshakeTimeout: CONFIG.wsCloseAfterNoSessionMs,
       instructions: [runtimeInstructions,
+        transferPolicy,
         'Live conversation policy: Speak Russian. Listen while speaking; stop or shorten speech naturally when interrupted. Do not invent actions or claim that a booking or transfer succeeded without a backend result.',
         'Delegate calendar requests, explicit human-transfer requests, and call completion to the backend. After the caller confirms all questions are resolved, delegate call completion, then say one short goodbye. If the caller corrects anything, continue helping instead.',
       ].join('\n\n'),
       backendInstructions: [runtimeInstructions,
+        transferPolicy,
         'You are the task backend, not the speaking voice. Preserve all business rules and confirmation requirements. Use only the provided tools. Return verified facts, outcomes, or one necessary question for the voice assistant. Never treat a request as already completed.',
         'Use callsec_end_call only after explicit caller confirmation that the conversation is finished. After its success instruct the voice assistant to say a brief goodbye. Use callsec_transfer_to_human only under the profile transfer rules or an explicit caller request.',
       ].join('\n\n'),
@@ -3346,7 +3382,12 @@ const audioServer = net.createServer((socket) => {
         if (audible) liveAudiblePlaybackUntil = assistantPlaybackUntil;
         if (outboundQueue.length > 100) failLive('live_playback_overrun');
       },
-      onTranscript({ role, text }) {
+      onTranscript({ role, text, startMs, endMs }) {
+        if (!liveTranscriptFinalized && liveTranscript) {
+          if (liveTranscript.append({ role, text, startMs, endMs })) {
+            liveTranscriptPending.push({ ts: nowIso(), role, text, startMs, endMs, source: 'live_delta' });
+          }
+        }
         if (!closed && !redirectRequested) {
           if (role === 'user' && text.trim()) liveCallState.noteInputSpeech();
           liveCallState.noteTranscriptDelta(role, text);
@@ -3362,8 +3403,11 @@ const audioServer = net.createServer((socket) => {
       onInputDrop({ milliseconds }) {
         liveInputDroppedMs += milliseconds;
         summary.liveInputDroppedMs = liveInputDroppedMs;
+        const now = Date.now();
+        liveRecentInputLoss = liveRecentInputLoss.filter((entry) => now - entry.at < 10_000);
+        liveRecentInputLoss.push({ at: now, milliseconds });
         logErr('[LIVE]', `input backlog dropped ${milliseconds}ms; total=${liveInputDroppedMs}ms`);
-        if (liveInputDroppedMs >= 2000) failLive('live_input_overrun');
+        if (liveRecentInputLoss.reduce((sum, entry) => sum + entry.milliseconds, 0) >= 2000) failLive('live_input_overrun');
       },
       async onToolCall(call) {
         if (closed || redirectRequested) return { ok: false, error: 'CALL_ENDED' };
@@ -3373,6 +3417,15 @@ const audioServer = net.createServer((socket) => {
             return await executeCalendarToolCall({ callId: call.callId, rawArguments: call.arguments });
           }
           if (call.name === 'callsec_transfer_to_human' && clientCfg.forwardingEnabled === true) {
+            let reason;
+            try { reason = JSON.parse(call.arguments).reason; } catch { return { ok: false, error: 'INVALID_TRANSFER_REASON' }; }
+            if (!['explicit_human', 'completion', 'stalemate'].includes(reason) || !canForwardCall(clientCfg, reason)) {
+              return { ok: false, error: 'TRANSFER_NOT_ALLOWED' };
+            }
+            if (reason === 'completion') {
+              liveCallState.requestFinish('live_assistant_completed');
+              return { ok: true, completionRequested: true, assistantInstruction: 'Коротко заверши разговор прощальной фразой. Перевод ещё не выполнен.' };
+            }
             clearOutboundAudio('live_human_transfer');
             redirectCallToMobile('live_human_transfer');
             return { ok: redirectRequested, transferRequested: redirectRequested };

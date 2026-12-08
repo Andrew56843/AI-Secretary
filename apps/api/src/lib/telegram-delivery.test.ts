@@ -143,7 +143,7 @@ test("unknown legacy claim time is treated conservatively as UNKNOWN", async (t)
 test("a completed send with failed persistence is not repeated after lease expiry", async (t) => {
   const f = fixture(t, { failCompletion: true });
   let sends = 0;
-  await assert.rejects(deliverTelegramTranscript("call-1", async () => { sends += 1; }), /Database unavailable/);
+  await assert.rejects(deliverTelegramTranscript("call-1", async () => { sends += 1; }), /TELEGRAM_DELIVERY_COMPLETION_NOT_CONFIRMED/);
   assert.equal(f.rows[0]!.status, TranscriptDeliveryStatus.SENDING);
   f.rows[0]!.claimedAt = new Date(Date.now() - TELEGRAM_DELIVERY_STALE_MS - 1);
   await deliverTelegramTranscript("call-1", async () => { sends += 1; });
