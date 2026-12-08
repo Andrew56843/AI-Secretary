@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { BillingTransactionType, CallDirection, PrismaClient } from "@prisma/client";
 import * as bcrypt from "bcryptjs";
+import { DEFAULT_PRIMARY_MODEL, PRIMARY_REALTIME_MODELS } from "../src/lib/realtime-models.js";
+
+const primaryModel = process.env.VOICE_PRIMARY_MODEL ?? DEFAULT_PRIMARY_MODEL;
+if (!PRIMARY_REALTIME_MODELS.some((model) => model === primaryModel)) {
+  throw new Error("Invalid VOICE_PRIMARY_MODEL");
+}
 
 const prisma = new PrismaClient();
 
@@ -65,7 +71,7 @@ async function main() {
       forwardingEnabled: true,
       forwardingOnComplete: true,
       forwardingOnStalemate: true,
-      realtimeModel: "gpt-realtime-2",
+      realtimeModel: primaryModel,
       voice: "cedar",
       maxDialogSeconds: 120,
       reservedNumberId: null,
@@ -87,7 +93,7 @@ async function main() {
       forwardingEnabled: true,
       forwardingOnComplete: true,
       forwardingOnStalemate: true,
-      realtimeModel: "gpt-realtime-2",
+      realtimeModel: primaryModel,
       voice: "cedar",
       maxDialogSeconds: 90,
       status: "ACTIVE"

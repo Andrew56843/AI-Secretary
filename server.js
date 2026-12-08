@@ -38,6 +38,10 @@ const { createLiveVoiceSession } = require('./live-voice');
 const { createLiveCallState } = require('./live-call-state');
 
 const DEFAULT_ASTERISK_OUTGOING_DIR = process.env.ASTERISK_OUTGOING_DIR || '/var/spool/asterisk/outgoing';
+const primaryVoiceModel = process.env.VOICE_PRIMARY_MODEL || 'gpt-live-1.1';
+if (!['gpt-live-1.1', 'gpt-realtime-2'].includes(primaryVoiceModel)) {
+  throw new Error('VOICE_PRIMARY_MODEL must be gpt-live-1.1 or gpt-realtime-2');
+}
 
 const CONFIG = {
   audioSocketHost: process.env.AUDIOSOCKET_HOST || '127.0.0.1',
@@ -69,10 +73,8 @@ const CONFIG = {
 
   openAiApiKey: process.env.OPENAI_API_KEY || '',
   openAiProxyUrl: process.env.OPENAI_PROXY_URL || process.env.SOCKS_PROXY_URL || '',
-  realtimeModel: process.env.REALTIME_MODEL || 'gpt-realtime-2',//
-  liveAllowedUserIds: String(process.env.OPENAI_LIVE_ALLOWED_USER_IDS || '').split(',').map((id) => id.trim()).filter(Boolean),
+  realtimeModel: primaryVoiceModel,
   liveBackendModel: process.env.OPENAI_LIVE_BACKEND_MODEL || 'gpt-5.6-luna',
-  //realtimeModel: process.env.REALTIME_MODEL || 'gpt-realtime-mini',
   defaultForwardPhone: process.env.DEFAULT_FORWARD_PHONE || process.env.FORWARD_PHONE || '',
 
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
@@ -1337,6 +1339,7 @@ function baseVoiceConfig() {
   return {
     clientId: 'default',
     clientName: 'Default',
+    realtimeModel: CONFIG.realtimeModel,
     forwardPhone: '',
     language: CONFIG.defaultLanguage,
     voice: CONFIG.defaultVoice,
@@ -3255,9 +3258,9 @@ const audioServer = net.createServer((socket) => {
 
   function openLive() {
     if (liveSession || closed) return;
-    if (!CONFIG.liveAllowedUserIds.includes(String(clientCfg.userId || '')) || !proxyAgent || !CONFIG.openAiApiKey) {
-      logErr('[LIVE]', 'Live is not enabled for this account or its proxy is unavailable');
-      requestCallHangup('live_not_enabled', { skipFinalLog: false });
+    if (!clientCfg.userId || !clientCfg.assistantProfileId || !proxyAgent || !CONFIG.openAiApiKey) {
+      logErr('[LIVE]', 'Authorized profile, credentials and proxy are required for Live');
+      requestCallHangup('live_not_authorized', { skipFinalLog: false });
       return;
     }
     const runtimeInstructions = buildSessionUpdate(clientCfg, meta).session.instructions;

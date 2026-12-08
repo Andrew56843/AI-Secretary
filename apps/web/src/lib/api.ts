@@ -19,6 +19,7 @@ import type {
   PhoneVerificationStatusResponse,
   PromptEditHistoryItem,
   ProfilesByMode,
+  PrimaryRealtimeModel,
   RealtimeModel,
   TelegramIntegration,
   UiMode
@@ -146,7 +147,7 @@ export function updateMyTimeZone(token: string, timeZone: string) {
 }
 
 export function getMyProfiles(token: string) {
-  return request<{ profiles: ProfilesByMode; availableRealtimeModels?: RealtimeModel[] }>("/api/profiles/me", { token });
+  return request<{ profiles: ProfilesByMode; availableRealtimeModels?: RealtimeModel[]; primaryRealtimeModel?: PrimaryRealtimeModel }>("/api/profiles/me", { token });
 }
 
 export function getBilling(token: string) {
@@ -233,7 +234,7 @@ export function saveProfile(
     maxDialogSeconds: number;
   }
 ) {
-  return request<{ profile: AssistantProfile }>(`/api/profiles/${mode}`, {
+  return request<{ profile: AssistantProfile; primaryRealtimeModel?: PrimaryRealtimeModel }>(`/api/profiles/${mode}`, {
     token,
     method: "PUT",
     body: payload

@@ -29,7 +29,7 @@ import {
   publicPhoneVerificationRequest
 } from "../lib/phone-verification.js";
 import { prisma } from "../lib/prisma.js";
-import { canUseRealtimeModel } from "../lib/realtime-models.js";
+import { isPrimaryRealtimeModel, resolveSelectedVoiceModel } from "../lib/realtime-models.js";
 import { decryptSecret } from "../lib/secret-box.js";
 import { parseSipLineProvisionInput } from "../lib/sip-line-provision-input.js";
 import { deliverTelegramTranscript } from "../lib/telegram.js";
@@ -825,10 +825,6 @@ voiceInternalRouter.post("/call/resolve", requireVoiceService, async (req, res) 
     res.status(404).json({ message: "No active assistant profile for this DID" });
     return;
   }
-  if (!canUseRealtimeModel(profile.realtimeModel, profile.userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
-    res.status(403).json({ message: "Experimental realtime model is not enabled for this account" });
-    return;
-  }
 
   const now = new Date();
   const [inboundProfile, outboundContact, testNumber] = await Promise.all([
@@ -927,11 +923,8 @@ voiceInternalRouter.post("/call/resolve", requireVoiceService, async (req, res) 
         assistantProfileId: profile.id,
         direction: direction ?? profile.mode,
         customerPhone,
-        realtimeModel: profile.realtimeModel
+        realtimeModel: isPrimaryRealtimeModel(profile.realtimeModel) ? env.VOICE_PRIMARY_MODEL : profile.realtimeModel
       });
-      if (!canUseRealtimeModel(snapshot.realtimeModel, profile.userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
-        throw new Error("REALTIME_MODEL_ACCESS_DENIED");
-      }
       if (outboundContact) {
         const startedContact = await tx.outboundContact.updateMany({
           where: {
@@ -962,10 +955,6 @@ voiceInternalRouter.post("/call/resolve", requireVoiceService, async (req, res) 
       return snapshot;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 10_000 });
   } catch (error) {
-    if (error instanceof Error && error.message === "REALTIME_MODEL_ACCESS_DENIED") {
-      res.status(403).json({ message: "Experimental realtime model is not enabled for this account" });
-      return;
-    }
     if (error instanceof Error && [
       "CALL_UUID_COLLISION", "INVALID_CALL_BILLING_SNAPSHOT", "UNSUPPORTED_REALTIME_MODEL", "QUEUED_CALL_UNAVAILABLE"
     ].includes(error.message)) {
@@ -1084,11 +1073,6 @@ voiceInternalRouter.post("/outbound/next", requireVoiceService, async (req, res)
     res.status(404).json({ message: "No active assistant profile for queued call mode" });
     return;
   }
-  if (!canUseRealtimeModel(profile.realtimeModel, profile.userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
-    await releaseOutboundContactWithoutAttempt(prisma, claimed.id);
-    res.json({ ok: true, job: null });
-    return;
-  }
 
   const route = resolveOutboundSipRoute({
     ownerPhone: profile.user.phone,
@@ -1113,7 +1097,7 @@ voiceInternalRouter.post("/outbound/next", requireVoiceService, async (req, res)
       attempts: claimed.attempts,
       nextAttemptAt: claimed.nextAttemptAt
     },
-    profile: mapProfileToVoiceConfig(profile, {
+    profile: mapProfileToVoiceConfig({ ...profile, realtimeModel: resolveSelectedVoiceModel(profile.realtimeModel, env.VOICE_PRIMARY_MODEL) }, {
       direction: callMode,
       outboundCallerId: route.callerId,
       outboundSipLine: route.sipLine,

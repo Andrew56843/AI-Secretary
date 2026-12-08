@@ -121,40 +121,48 @@ restart the host voice service from the same checkout after active calls end.
 Check the image/container revision labels and health endpoints after each
 deployment.
 
-### Experimental GPT-Live
+### Primary GPT-Live Model
 
-GPT-Live is a separate voice transport, not a Realtime model alias. It uses
-`wss://api.openai.com/v1/live/sessions` through the existing authenticated proxy.
-Existing profiles and newly provisioned accounts continue to use Realtime.
-No database migration is needed: the model identifier is already stored as text.
+GPT-Live is a separate voice transport, not a renamed Realtime connection. It
+uses `wss://api.openai.com/v1/live/sessions` through the existing authenticated
+proxy. `VOICE_PRIMARY_MODEL=gpt-live-1.1` is the default in both the API and host
+voice environments. It replaces the primary Realtime-2 choice for every account
+and both call directions. Realtime Mini remains an independent economy choice.
+The former per-user `OPENAI_LIVE_ALLOWED_USER_IDS` flag is obsolete.
 
-Enable only explicitly selected accounts by setting the same comma-separated
-`OPENAI_LIVE_ALLOWED_USER_IDS` in the private API and host voice environments.
-An empty list disables Live. Recreate the API and restart voice only after calls
-and pending post-call work drain. The UI shows the experimental model only to
-allowed users; both API admission and the voice process enforce the restriction.
-`OPENAI_LIVE_BACKEND_MODEL` configures the host's Responses delegation model
-(default `gpt-5.6-luna`). It has separate provider charges. The experimental
-customer tariff remains 10 RUB/min inbound and 12 RUB/min outbound, with the
-selected model and rate frozen in each call's billing snapshot.
+Migration `20261208120000_primary_live_voice` changes the profile model default
+and existing Realtime-2 profile selections to Live. It does not modify prompts,
+voices, durations, transfers, Mini selections, historical calls or frozen billing
+snapshots. Back up the database, profiles, environment files and matching Git
+revision before deployment. Drain calls and pending post-call work, then deploy
+the API and voice code together. Never seed the production database.
 
-Before a test, privately save both profiles, environment files, the deployed Git
-revision and a database backup. Change only the selected outbound profile's
-model to `gpt-live-1.1`; preserve its prompt, greeting, voice, duration and transfer
-rules. The Live model speaks the greeting itself. Do not copy Realtime cached
-audio into its continuously clocked input or replay buffered microphone audio.
-Test one explicitly confirmed owner number, not an existing customer batch.
-Remove its deferred retry after a missed test instead of silently redialing.
+Only new admissions resolve a primary model selection against the current
+configuration. An already authorized UUID retains its exact model and price;
+neither a profile edit nor a configuration rollback reinterprets its snapshot.
+Both transports remain supported for those existing snapshots. The primary
+customer tariff stays 10 RUB/min inbound and 12 RUB/min outbound.
+`OPENAI_LIVE_BACKEND_MODEL` configures the Responses delegation model on the host
+(default `gpt-5.6-luna`); its provider charges are separate from Live session time.
 
-For immediate behavioral rollback, wait for the test call to end and save the
-outbound profile with its previous Realtime model. This needs no restart or
-database restore. Keep the independent inbound profile untouched. To disable the
-experiment completely, empty the allowlist in both environments and recreate
-the API/restart voice after calls drain. If rolling back the application revision,
-first return every Live profile to Realtime while the new API is still running;
-the old billing code must never finalize a Live snapshot or an in-flight call.
-Retain the matching images, Git revision, private environment backups and SIP
-configuration. Do not overwrite unrelated production changes such as Caddy.
+For a behavioral rollback, set `VOICE_PRIMARY_MODEL=gpt-realtime-2` in both private
+environments, drain calls, recreate the API and restart voice. Do not restore the
+database or rewrite historical snapshots. The UI, default selections and new
+primary-model calls then use Realtime-2, while Mini stays unchanged. Restore the
+Live value through the same procedure to enable it again. Keep the Live-aware
+application revision so it can finalize all historical model types safely.
+
+Live speaks greetings itself; the old TTS greeting cache is retained for Realtime
+rollback. The voice selector loads Live recordings from `/voice-previews/live-1.1`
+and keeps the original preview directory for Mini and Realtime-2. The reproducible
+generator is `scripts/generate-live-voice-previews.cjs`; its manifest records model,
+voice and generation provenance without credentials. Preserve all selected voice
+identifiers. A one-second incoming transfer limit still forwards after one second;
+it must not be changed merely to demonstrate a different voice model.
+
+Retain previous images, private environment backups and SIP configuration. Never
+overwrite unrelated production changes such as Caddy, delete recordings or reset
+customer queues as part of a model rollout. Do not place an unsolicited test call.
 
 ### Dedicated SIP Line Rollout
 

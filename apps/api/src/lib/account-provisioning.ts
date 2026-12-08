@@ -1,4 +1,5 @@
 import { BillingTransactionType, CallDirection, type Prisma } from "@prisma/client";
+import { env } from "../config.js";
 import { createBalanceLedgerEntry } from "./balance-ledger.js";
 import { rublesToKopecks } from "./money.js";
 
@@ -19,7 +20,7 @@ export async function createDefaultProfiles(tx: Prisma.TransactionClient, userId
         forwardingEnabled: true,
         forwardingOnComplete: true,
         forwardingOnStalemate: true,
-        realtimeModel: "gpt-realtime-2",
+        realtimeModel: env.VOICE_PRIMARY_MODEL,
         voice: "alloy",
         maxDialogSeconds: 120
       },
@@ -34,7 +35,7 @@ export async function createDefaultProfiles(tx: Prisma.TransactionClient, userId
         forwardingEnabled: true,
         forwardingOnComplete: true,
         forwardingOnStalemate: true,
-        realtimeModel: "gpt-realtime-2",
+        realtimeModel: env.VOICE_PRIMARY_MODEL,
         voice: "alloy",
         maxDialogSeconds: 90
       }

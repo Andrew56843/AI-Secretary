@@ -6,7 +6,7 @@ import { createGreetingAudioCacheKey, generateGreetingAudioPcm24 } from "../lib/
 import { warmCalendarSchedulePolicy } from "../lib/google-calendar.js";
 import { OpenAiRequestError, postOpenAiJson } from "../lib/openai.js";
 import { prisma } from "../lib/prisma.js";
-import { availableRealtimeModels, canUseRealtimeModel, REALTIME_MODELS } from "../lib/realtime-models.js";
+import { availableRealtimeModels, resolveSelectedVoiceModel, REALTIME_MODELS } from "../lib/realtime-models.js";
 import { requireAuth } from "../middleware/require-auth.js";
 
 const profilesRouter = Router();
@@ -75,6 +75,10 @@ function includeProfileRelations() {
       select: { callLogs: true }
     }
   } satisfies Prisma.AssistantProfileInclude;
+}
+
+function mapProfileForResponse<T extends { realtimeModel: string }>(profile: T) {
+  return { ...profile, realtimeModel: resolveSelectedVoiceModel(profile.realtimeModel, env.VOICE_PRIMARY_MODEL) };
 }
 
 function buildPromptEditorRequest(payload: z.infer<typeof applyPromptEditSchema>) {
@@ -193,14 +197,16 @@ profilesRouter.post("/prompt/apply", requireAuth, async (req, res) => {
 });
 
 profilesRouter.get("/me", requireAuth, async (req, res) => {
-  const profiles = await prisma.assistantProfile.findMany({
+  const storedProfiles = await prisma.assistantProfile.findMany({
     where: { userId: req.user!.userId },
     include: includeProfileRelations(),
     orderBy: { mode: "asc" }
   });
+  const profiles = storedProfiles.map(mapProfileForResponse);
 
   res.json({
-    availableRealtimeModels: availableRealtimeModels(req.user!.userId, env.OPENAI_LIVE_ALLOWED_USER_IDS),
+    primaryRealtimeModel: env.VOICE_PRIMARY_MODEL,
+    availableRealtimeModels: availableRealtimeModels(env.VOICE_PRIMARY_MODEL),
     profiles: {
       inbound: profiles.find((profile) => profile.mode === CallDirection.INBOUND) ?? null,
       outbound: profiles.find((profile) => profile.mode === CallDirection.OUTBOUND) ?? null
@@ -237,7 +243,7 @@ profilesRouter.put("/:mode/forwarding", requireAuth, async (req, res) => {
     include: includeProfileRelations()
   });
 
-  res.json({ profile });
+  res.json({ profile: mapProfileForResponse(profile), primaryRealtimeModel: env.VOICE_PRIMARY_MODEL });
 });
 
 profilesRouter.put("/:mode", requireAuth, async (req, res) => {
@@ -266,16 +272,12 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
       }
     }
   });
-  const effectiveModel = payload.realtimeModel ?? existingAudio?.realtimeModel ?? "gpt-realtime-2";
-  if (!canUseRealtimeModel(effectiveModel, userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
-    res.status(403).json({ message: "Экспериментальная модель недоступна для этого аккаунта" });
-    return;
-  }
+  const effectiveModel = resolveSelectedVoiceModel(payload.realtimeModel ?? existingAudio?.realtimeModel, env.VOICE_PRIMARY_MODEL);
   const effectiveVoice = payload.voice ?? existingAudio?.voice ?? "alloy";
   const effectiveCacheKey = createGreetingAudioCacheKey(payload.greetingText, effectiveVoice);
   let generatedGreetingAudio: Awaited<ReturnType<typeof generateGreetingAudioPcm24>> | null = null;
 
-  if (existingAudio?.greetingAudioCache?.cacheKey !== effectiveCacheKey) {
+  if (effectiveModel !== "gpt-live-1.1" && existingAudio?.greetingAudioCache?.cacheKey !== effectiveCacheKey) {
     try {
       generatedGreetingAudio = await generateGreetingAudioPcm24(payload.greetingText, effectiveVoice);
     } catch (error) {
@@ -298,9 +300,11 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
     async (tx) => {
       const user = await tx.user.findUniqueOrThrow({ where: { id: userId } });
       const existing = await tx.assistantProfile.findUnique({
-        where: { userId_mode: { userId, mode } }
+        where: { userId_mode: { userId, mode } },
+        include: { greetingAudioCache: { select: { cacheKey: true } } }
       });
-      if (!canUseRealtimeModel(payload.realtimeModel ?? existing?.realtimeModel ?? "gpt-realtime-2", userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
+      const realtimeModel = resolveSelectedVoiceModel(payload.realtimeModel ?? existing?.realtimeModel, env.VOICE_PRIMARY_MODEL);
+      if (realtimeModel !== "gpt-live-1.1" && !generatedGreetingAudio && existing?.greetingAudioCache?.cacheKey !== effectiveCacheKey) {
         return null;
       }
 
@@ -317,14 +321,14 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
             greetingText: payload.greetingText,
             forwardingPhone: user.phone,
             ...forwardingRules,
-            realtimeModel: payload.realtimeModel ?? "gpt-realtime-2",
+            realtimeModel,
             voice: effectiveVoice,
             maxDialogSeconds: payload.maxDialogSeconds
           },
           include: includeProfileRelations()
         });
 
-        if (generatedGreetingAudio) {
+        if (generatedGreetingAudio && realtimeModel !== "gpt-live-1.1") {
           await tx.greetingAudioCache.create({
             data: {
               assistantProfileId: created.id,
@@ -346,14 +350,18 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
           greetingText: payload.greetingText,
           forwardingPhone: user.phone,
           ...forwardingRules,
-          ...(payload.realtimeModel !== undefined ? { realtimeModel: payload.realtimeModel } : {}),
+          realtimeModel,
           voice: effectiveVoice,
           maxDialogSeconds: payload.maxDialogSeconds
         },
         include: includeProfileRelations()
       });
 
-      if (generatedGreetingAudio) {
+      if (realtimeModel === "gpt-live-1.1" && existing.greetingAudioCache?.cacheKey && existing.greetingAudioCache.cacheKey !== effectiveCacheKey) {
+        await tx.greetingAudioCache.deleteMany({
+          where: { assistantProfileId: updated.id, cacheKey: { not: effectiveCacheKey } }
+        });
+      } else if (generatedGreetingAudio && realtimeModel !== "gpt-live-1.1") {
         await tx.greetingAudioCache.upsert({
           where: { assistantProfileId: updated.id },
           create: {
@@ -369,13 +377,13 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
   );
 
   if (!profile) {
-    res.status(403).json({ message: "Экспериментальная модель недоступна для этого аккаунта" });
+    res.status(409).json({ message: "Настройки сценария изменились. Повторите сохранение." });
     return;
   }
 
   warmCalendarSchedulePolicy(profile.prompt);
 
-  res.json({ profile });
+  res.json({ profile, primaryRealtimeModel: env.VOICE_PRIMARY_MODEL });
 });
 
 export { profilesRouter };

@@ -6,23 +6,31 @@ import { env } from "../config.js";
 import { voiceInternalRouter } from "../routes/voice-internal.js";
 import { prisma } from "./prisma.js";
 
-test("HTTP admission snapshots billing before marking active and returns the same model after a profile edit", async (t) => {
+test("new calls resolve the primary model in both directions while admitted UUIDs keep exact models and rates", async (t) => {
   const original = {
-    voiceToken: env.VOICE_SERVICE_TOKEN, testCaller: env.TEST_CALLER_ID,
-    liveAllowedUserIds: env.OPENAI_LIVE_ALLOWED_USER_IDS,
+    voiceToken: env.VOICE_SERVICE_TOKEN, testCaller: env.TEST_CALLER_ID, primaryModel: env.VOICE_PRIMARY_MODEL,
     findProfile: prisma.assistantProfile.findFirst,
     findInbound: prisma.assistantProfile.findUnique,
+    findOutbound: prisma.outboundContact.findFirst,
+    findContactName: prisma.phoneContactName.findUnique,
     transaction: prisma.$transaction
   };
   env.VOICE_SERVICE_TOKEN = "test-billing-admission-token-00000000000000";
   env.TEST_CALLER_ID = undefined;
-  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
   let currentModel = "gpt-realtime-2";
+  let direction: CallDirection = CallDirection.INBOUND;
+  let callUuid = "primary-call-0";
   let snapshot: CallBillingSnapshot | null = null;
   const events: string[] = [];
-  const number = { id: "number-1", number: "+79952225213", providerDid: "did_79952225213", assigned: true, sipLine: null };
+  const number = {
+    id: "number-1", number: "+79952225213", providerDid: "did_79952225213", assigned: true,
+    sipLine: {
+      enabled: true, asteriskEndpoint: "callsec-sip-79952225213", server: "sip.novofon.ru",
+      port: 5061, transport: "tls", updatedAt: new Date()
+    }
+  };
   const profile = {
-    id: "profile-1", userId: "user-1", mode: CallDirection.INBOUND, status: ProfileStatus.ACTIVE,
+    id: "profile-1", userId: "user-1", status: ProfileStatus.ACTIVE,
     title: "Test profile", businessName: null, prompt: "", greetingText: "Test greeting",
     voice: "marin", maxDialogSeconds: 1, greetingAudioCache: null, reservedNumber: number,
     forwardingEnabled: true, forwardingOnComplete: true, forwardingOnStalemate: true, forwardingPhone: "+79990000001",
@@ -31,8 +39,13 @@ test("HTTP admission snapshots billing before marking active and returns the sam
       numberRentExpiresAt: new Date(Date.now() + 86400_000), googleAccount: null, telegramAccount: null
     }
   };
-  prisma.assistantProfile.findFirst = (async () => ({ ...profile, realtimeModel: currentModel })) as unknown as typeof original.findProfile;
+  prisma.assistantProfile.findFirst = (async () => ({ ...profile, mode: direction, realtimeModel: currentModel })) as unknown as typeof original.findProfile;
   prisma.assistantProfile.findUnique = (async () => ({ reservedNumber: number })) as unknown as typeof original.findInbound;
+  prisma.outboundContact.findFirst = (async () => ({
+    id: "contact-1", userId: profile.userId, phone: "+79990000002", attempts: 0,
+    queuedForCall: true, callMode: direction, activeCallUuid: null
+  })) as unknown as typeof original.findOutbound;
+  prisma.phoneContactName.findUnique = (async () => null) as unknown as typeof original.findContactName;
   const tx = {
     $executeRaw: async () => { events.push("lock"); return 1; },
     callBillingSnapshot: {
@@ -43,6 +56,7 @@ test("HTTP admission snapshots billing before marking active and returns the sam
         return snapshot;
       }
     },
+    outboundContact: { updateMany: async () => { events.push("queued-call"); return { count: 1 }; } },
     activeCall: { upsert: async () => { events.push("active-call"); return {}; } }
   } as unknown as Prisma.TransactionClient;
   prisma.$transaction = (async (callback: (client: Prisma.TransactionClient) => Promise<unknown>) => callback(tx)) as unknown as typeof original.transaction;
@@ -55,9 +69,11 @@ test("HTTP admission snapshots billing before marking active and returns the sam
   t.after(async () => {
     env.VOICE_SERVICE_TOKEN = original.voiceToken;
     env.TEST_CALLER_ID = original.testCaller;
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = original.liveAllowedUserIds;
+    env.VOICE_PRIMARY_MODEL = original.primaryModel;
     prisma.assistantProfile.findFirst = original.findProfile;
     prisma.assistantProfile.findUnique = original.findInbound;
+    prisma.outboundContact.findFirst = original.findOutbound;
+    prisma.phoneContactName.findUnique = original.findContactName;
     prisma.$transaction = original.transaction;
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   });
@@ -68,53 +84,54 @@ test("HTTP admission snapshots billing before marking active and returns the sam
       "content-type": "application/json", "x-voice-service-token": env.VOICE_SERVICE_TOKEN!
     },
     body: JSON.stringify({
-      uuid: "call-start-snapshot", did: number.number, callerId: "+79990000002",
-      assistantProfileId: profile.id, direction: "INBOUND"
+      uuid: callUuid, did: number.number, callerId: "+79990000002", assistantProfileId: profile.id, direction,
+      ...(direction === CallDirection.OUTBOUND ? { outboundContactId: "contact-1" } : {})
     })
   });
+  type VoiceProfile = { realtimeModel: string; voice: string; maxDialogSeconds: number; forwardAfterMs: number };
 
-  const first = await send();
-  assert.equal(first.status, 200);
-  const firstProfile = ((await first.json()) as { profile: { realtimeModel: string; maxDialogSeconds: number; forwardAfterMs: number } }).profile;
-  assert.equal(firstProfile.realtimeModel, "gpt-realtime-2");
-  assert.equal(firstProfile.maxDialogSeconds, 1);
-  assert.equal(firstProfile.forwardAfterMs, 1000);
-  assert.deepEqual(events, ["lock", "snapshot-read", "snapshot-create", "active-call"]);
-  assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, 1000);
+  let sequence = 0;
+  for (const callDirection of [CallDirection.INBOUND, CallDirection.OUTBOUND]) {
+    direction = callDirection;
+    for (const primaryModel of ["gpt-live-1.1", "gpt-realtime-2"] as const) {
+      for (const storedModel of ["gpt-realtime-2", "gpt-live-1.1", "gpt-realtime-mini"]) {
+        env.VOICE_PRIMARY_MODEL = primaryModel;
+        currentModel = storedModel;
+        callUuid = `primary-call-${++sequence}`;
+        snapshot = null;
+        events.length = 0;
+        const expectedModel = storedModel === "gpt-realtime-mini" ? storedModel : primaryModel;
+        const expectedRate = storedModel === "gpt-realtime-mini"
+          ? direction === CallDirection.INBOUND ? 500 : 700
+          : direction === CallDirection.INBOUND ? 1000 : 1200;
+        const first = await send();
+        assert.equal(first.status, 200);
+        const firstProfile = ((await first.json()) as { profile: VoiceProfile }).profile;
+        assert.equal(firstProfile.realtimeModel, expectedModel);
+        assert.equal(firstProfile.voice, "marin");
+        assert.equal(firstProfile.maxDialogSeconds, 1);
+        assert.equal(firstProfile.forwardAfterMs, 1000);
+        assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, expectedRate);
+        assert.deepEqual(events, ["lock", "snapshot-read", "snapshot-create", ...(direction === CallDirection.OUTBOUND ? ["queued-call"] : []), "active-call"]);
 
-  currentModel = "gpt-realtime-mini";
-  const repeated = await send();
-  assert.equal(repeated.status, 200);
-  assert.equal(((await repeated.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-realtime-2");
-  assert.deepEqual(events.slice(4), ["lock", "snapshot-read", "active-call"]);
-  assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, 1000);
-
-  currentModel = "gpt-live-1.1";
-  snapshot = null;
-  events.length = 0;
-  for (const allowedUserIds of [undefined, "", "user-11", "*", "+79990000001"]) {
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = allowedUserIds;
-    const denied = await send();
-    assert.equal(denied.status, 403);
-    assert.deepEqual(events, [], "denied Live calls must not freeze billing or activate calls");
-    assert.equal(snapshot, null);
+        env.VOICE_PRIMARY_MODEL = primaryModel === "gpt-live-1.1" ? "gpt-realtime-2" : "gpt-live-1.1";
+        currentModel = "unknown-after-profile-edit";
+        const frozen = snapshot as CallBillingSnapshot | null;
+        assert.ok(frozen);
+        frozen.rateKopecksPerMinute = expectedRate - 1;
+        events.length = 0;
+        const repeated = await send();
+        assert.equal(repeated.status, 200);
+        assert.equal(((await repeated.json()) as { profile: VoiceProfile }).profile.realtimeModel, expectedModel);
+        assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, expectedRate - 1);
+        assert.deepEqual(events, ["lock", "snapshot-read", ...(direction === CallDirection.OUTBOUND ? ["queued-call"] : []), "active-call"]);
+      }
+    }
   }
 
-  env.OPENAI_LIVE_ALLOWED_USER_IDS = " user-1 , user-2 ";
-  const live = await send();
-  assert.equal(live.status, 200);
-  assert.equal(((await live.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
-  assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, 1000);
-  assert.deepEqual(events, ["lock", "snapshot-read", "snapshot-create", "active-call"]);
-
-  currentModel = "gpt-realtime-2";
-  const liveRepeat = await send();
-  assert.equal(liveRepeat.status, 200);
-  assert.equal(((await liveRepeat.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
-  assert.deepEqual(events.slice(4), ["lock", "snapshot-read", "active-call"]);
-
-  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
-  const revokedRepeat = await send();
-  assert.equal(revokedRepeat.status, 403, "a frozen Live snapshot cannot bypass revoked access after a profile edit");
-  assert.deepEqual(events.slice(7), ["lock", "snapshot-read"]);
+  currentModel = "unknown-model";
+  snapshot = null;
+  events.length = 0;
+  assert.equal((await send()).status, 409);
+  assert.deepEqual(events, ["lock", "snapshot-read"], "an unsupported new selection must not freeze billing or activate calls");
 });

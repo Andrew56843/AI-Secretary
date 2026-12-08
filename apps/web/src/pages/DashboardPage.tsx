@@ -3,6 +3,7 @@ import type { CSSProperties, FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { SCENARIO_TEMPLATES } from "../lib/scenario-templates";
 import type { ScenarioTemplateId } from "../lib/scenario-template-types";
+import { voicePreviewUrl } from "../lib/voice-preview";
 import {
   applyPromptCommand,
   changePassword,
@@ -44,6 +45,7 @@ import type {
   PhoneContactName,
   PromptEditHistoryItem,
   ProfilesByMode,
+  PrimaryRealtimeModel,
   RealtimeModel,
   RealtimeVoice,
   TranscriptDelivery,
@@ -128,10 +130,8 @@ const DEFAULT_STATS: OutboundStats = {
 const OUTBOUND_CONTACTS_PAGE_SIZE = 5;
 const BILLING_HISTORY_PAGE_SIZE = 5;
 const CALL_LOGS_PAGE_SIZE = 4;
-const VOICE_PREVIEW_PATH = "/voice-previews";
 const SBP_PHONE = "+79054176285";
 const SBP_PHONE_DISPLAY = "+7 905 417 62 85";
-const DEFAULT_REALTIME_MODELS: RealtimeModel[] = ["gpt-realtime-mini", "gpt-realtime-2"];
 
 const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
   {
@@ -148,15 +148,15 @@ const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
     badge: "Дороже",
     inboundRateRubPerMinute: 10,
     outboundRateRubPerMinute: 12,
-    description: "Основная модель по умолчанию для более живых и ответственных диалогов."
+    description: "Основная модель для более живых и ответственных диалогов."
   },
   {
     value: "gpt-live-1.1",
     title: "gpt-live-1.1",
-    badge: "Экспериментальная",
+    badge: "Основная",
     inboundRateRubPerMinute: 10,
     outboundRateRubPerMinute: 12,
-    description: "Экспериментальная модель. Доступна для ограниченного тестирования."
+    description: "Основная модель по умолчанию для живых и естественных диалогов."
   }
 ];
 
@@ -397,7 +397,7 @@ function SettingsIcon() {
   );
 }
 
-function defaultForm(mode: UiMode): ProfileForm {
+function defaultForm(mode: UiMode, primaryModel: PrimaryRealtimeModel = "gpt-live-1.1"): ProfileForm {
   return {
     title: MODE_LABEL[mode],
     businessName: "",
@@ -407,15 +407,15 @@ function defaultForm(mode: UiMode): ProfileForm {
     forwardingEnabled: true,
     forwardingOnComplete: true,
     forwardingOnStalemate: true,
-    realtimeModel: "gpt-realtime-2",
+    realtimeModel: primaryModel,
     voice: "alloy",
     maxDialogSeconds: mode === "inbound" ? 120 : 90
   };
 }
 
-function formFromProfile(profile: AssistantProfile | null, mode: UiMode): ProfileForm {
+function formFromProfile(profile: AssistantProfile | null, mode: UiMode, primaryModel: PrimaryRealtimeModel = "gpt-live-1.1"): ProfileForm {
   if (!profile) {
-    return defaultForm(mode);
+    return defaultForm(mode, primaryModel);
   }
 
   return {
@@ -427,7 +427,7 @@ function formFromProfile(profile: AssistantProfile | null, mode: UiMode): Profil
     forwardingEnabled: profile.forwardingEnabled ?? true,
     forwardingOnComplete: profile.forwardingOnComplete ?? profile.forwardingEnabled ?? true,
     forwardingOnStalemate: profile.forwardingOnStalemate ?? profile.forwardingEnabled ?? true,
-    realtimeModel: profile.realtimeModel ?? "gpt-realtime-2",
+    realtimeModel: profile.realtimeModel ?? primaryModel,
     voice: profile.voice ?? "alloy",
     maxDialogSeconds: profile.maxDialogSeconds
   };
@@ -448,8 +448,8 @@ function comparableProfileForm(form: ProfileForm) {
   };
 }
 
-function hasSavedScenarioChanges(form: ProfileForm, profile: AssistantProfile | null, mode: UiMode) {
-  return JSON.stringify(comparableProfileForm(form)) !== JSON.stringify(comparableProfileForm(formFromProfile(profile, mode)));
+function hasSavedScenarioChanges(form: ProfileForm, profile: AssistantProfile | null, mode: UiMode, primaryModel: PrimaryRealtimeModel = "gpt-live-1.1") {
+  return JSON.stringify(comparableProfileForm(form)) !== JSON.stringify(comparableProfileForm(formFromProfile(profile, mode, primaryModel)));
 }
 
 function formatStatus(status: CallLog["status"] | OutboundContact["status"]) {
@@ -631,7 +631,7 @@ function CallRecordingPlayer({ token, logId }: { token: string; logId: string })
 export function DashboardPage({ token, user, onAuthorized, onLogout }: DashboardProps) {
   const [activeMode, setActiveMode] = useState<UiMode>("inbound");
   const [profiles, setProfiles] = useState<ProfilesByMode>({ inbound: null, outbound: null });
-  const [availableRealtimeModels, setAvailableRealtimeModels] = useState<RealtimeModel[]>(DEFAULT_REALTIME_MODELS);
+  const [primaryRealtimeModel, setPrimaryRealtimeModel] = useState<PrimaryRealtimeModel>("gpt-live-1.1");
   const [billing, setBilling] = useState<BillingState | null>(null);
   const [billingHistoryOpen, setBillingHistoryOpen] = useState(false);
   const [billingHistory, setBillingHistory] = useState<BillingTransaction[]>([]);
@@ -706,8 +706,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
 
     async function bootstrap() {
       try {
+        stopVoicePreview();
         setLoading(true);
-        setAvailableRealtimeModels(DEFAULT_REALTIME_MODELS);
         const [
           profilesResult,
           billingResult,
@@ -733,7 +733,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
         }
 
         setProfiles(profilesResult.profiles);
-        setAvailableRealtimeModels(profilesResult.availableRealtimeModels ?? DEFAULT_REALTIME_MODELS);
+        const primaryModel = profilesResult.primaryRealtimeModel ?? "gpt-live-1.1";
+        setPrimaryRealtimeModel(primaryModel);
         setBilling(billingResult.billing);
         setIntegrations(integrationsResult.integrations);
         setLogsByMode({ inbound: inboundLogs.logs, outbound: outboundLogs.logs });
@@ -743,7 +744,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
         setStats(outboundResult.stats);
         setOutboundPagination(outboundResult.pagination);
         setContactNames(contactMapFromList(contactNamesResult.contacts));
-        setForm(formFromProfile(profilesResult.profiles.inbound, "inbound"));
+        setForm(formFromProfile(profilesResult.profiles.inbound, "inbound", primaryModel));
       } catch (bootstrapError) {
         if (isMounted) {
           setError(bootstrapError instanceof Error ? bootstrapError.message : "Не удалось загрузить кабинет");
@@ -788,7 +789,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   }, [activeCalls.length]);
 
   const activeProfile = profiles[activeMode];
-  const realtimeModelOptions = REALTIME_MODEL_OPTIONS.filter((option) => availableRealtimeModels.includes(option.value));
+  const realtimeModelOptions = REALTIME_MODEL_OPTIONS.filter((option) => option.value === "gpt-realtime-mini" || option.value === primaryRealtimeModel);
   const activeLogsPagination = logsPaginationByMode[activeMode];
   const reservedNumber = billing?.reservedNumber?.number ?? null;
   const selectedVoice = VOICE_OPTIONS.find((option) => option.value === form.voice) ?? VOICE_OPTIONS[0];
@@ -802,7 +803,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   const numberRentalDisabled = Boolean(
     numberRentalSaving || !billing || !numberRentalBalanceEnough || numberRentalBlockedByWindow
   );
-  const hasScenarioChanges = hasSavedScenarioChanges(form, activeProfile, activeMode);
+  const hasScenarioChanges = hasSavedScenarioChanges(form, activeProfile, activeMode, primaryRealtimeModel);
   const scenarioReady = form.prompt.trim().length >= 20 && form.greetingText.trim().length >= 4;
   const showTemplatePicker =
     templatePickerOpen[activeMode] || (form.prompt.trim().length === 0 && !templatePickerDismissed[activeMode]);
@@ -811,7 +812,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
     setActiveMode(mode);
     setNotice(null);
     setError(null);
-    setForm(formFromProfile(profiles[mode], mode));
+    stopVoicePreview();
+    setForm(formFromProfile(profiles[mode], mode, primaryRealtimeModel));
   }
 
   function handleTemplateToggle() {
@@ -900,8 +902,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   async function refreshProfiles() {
     const result = await getMyProfiles(token);
     setProfiles(result.profiles);
-    setAvailableRealtimeModels(result.availableRealtimeModels ?? DEFAULT_REALTIME_MODELS);
-    return result.profiles;
+    setPrimaryRealtimeModel(result.primaryRealtimeModel ?? "gpt-live-1.1");
+    return result;
   }
 
   async function refreshBilling() {
@@ -977,7 +979,10 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
       });
 
       setProfiles((prev) => ({ ...prev, [activeMode]: response.profile }));
-      setForm(formFromProfile(response.profile, activeMode));
+      const primaryModel = response.primaryRealtimeModel ?? primaryRealtimeModel;
+      setPrimaryRealtimeModel(primaryModel);
+      if (response.profile.realtimeModel !== form.realtimeModel) stopVoicePreview();
+      setForm(formFromProfile(response.profile, activeMode, primaryModel));
       setNotice("Сценарий сохранен");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Не удалось сохранить сценарий");
@@ -995,7 +1000,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
       const response = await rentPhoneNumber(token);
       setBilling(response.billing);
       const nextProfiles = await refreshProfiles();
-      setForm(formFromProfile(nextProfiles[activeMode], activeMode));
+      stopVoicePreview();
+      setForm(formFromProfile(nextProfiles.profiles[activeMode], activeMode, nextProfiles.primaryRealtimeModel ?? "gpt-live-1.1"));
       setNotice(reservedNumber ? "Аренда номера продлена" : "Номер AI секретаря зарезервирован");
     } catch (rentError) {
       setError(rentError instanceof Error ? rentError.message : "Не удалось зарезервировать или продлить номер");
@@ -1046,6 +1052,11 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
     setForm({ ...form, voice: nextVoice });
   }
 
+  function handleModelChange(nextModel: RealtimeModel) {
+    if (nextModel !== form.realtimeModel) stopVoicePreview();
+    setForm({ ...form, realtimeModel: nextModel });
+  }
+
   async function handleVoicePreview(option: VoiceOption) {
     if (previewingVoice === option.value) {
       stopVoicePreview();
@@ -1059,7 +1070,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
     setNotice(null);
 
     try {
-      const audio = new Audio(`${VOICE_PREVIEW_PATH}/${option.value}.mp3`);
+      const audio = new Audio(voicePreviewUrl(form.realtimeModel, option.value));
       audio.preload = "auto";
       voicePreviewAudioRef.current = audio;
 
@@ -1530,7 +1541,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                           name="realtime-model"
                           value={option.value}
                           checked={form.realtimeModel === option.value}
-                          onChange={() => setForm({ ...form, realtimeModel: option.value })}
+                          onChange={() => handleModelChange(option.value)}
                         />
                         <span>
                           <strong>{option.title}</strong>

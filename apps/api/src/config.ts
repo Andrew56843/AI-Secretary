@@ -1,5 +1,6 @@
 import { config as loadEnv } from "dotenv";
 import { z } from "zod";
+import { DEFAULT_PRIMARY_MODEL, PRIMARY_REALTIME_MODELS } from "./lib/realtime-models.js";
 
 loadEnv();
 
@@ -21,7 +22,7 @@ const envSchema = z.object({
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
   RATE_LIMIT_ENABLED: booleanString.default(true),
   OPENAI_API_KEY: optionalString,
-  OPENAI_LIVE_ALLOWED_USER_IDS: optionalString,
+  VOICE_PRIMARY_MODEL: z.enum(PRIMARY_REALTIME_MODELS).default(DEFAULT_PRIMARY_MODEL),
   OPENAI_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
   OPENAI_PROXY_URL: optionalString,
   SOCKS_PROXY_URL: optionalString,

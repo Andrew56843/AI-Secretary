@@ -8,53 +8,61 @@ import { voiceInternalRouter } from "../routes/voice-internal.js";
 import { createToken } from "./auth.js";
 import { createGreetingAudioCacheKey } from "./greeting-audio.js";
 import { prisma } from "./prisma.js";
-import { availableRealtimeModels, canUseRealtimeModel } from "./realtime-models.js";
+import { availableRealtimeModels, DEFAULT_PRIMARY_MODEL, resolveSelectedVoiceModel } from "./realtime-models.js";
 
-const BASE_MODELS = ["gpt-realtime-mini", "gpt-realtime-2"];
+const PRIMARY_MODELS = ["gpt-live-1.1", "gpt-realtime-2"] as const;
 
-test("Live is disabled without an exact allowlisted user ID while established models stay available", () => {
-  for (const allowlist of [undefined, "", "  ,  ", "other-user", "live-user-extra", "prefix-live-user", "LIVE-USER", "*", "+79990000001", "admin"]) {
-    assert.equal(canUseRealtimeModel("gpt-live-1.1", "live-user", allowlist), false, String(allowlist));
-    assert.deepEqual(availableRealtimeModels("live-user", allowlist), BASE_MODELS);
-    for (const model of BASE_MODELS) assert.equal(canUseRealtimeModel(model, "live-user", allowlist), true);
+test("Live is the default primary model and either primary alias resolves to the configured choice", () => {
+  assert.equal(DEFAULT_PRIMARY_MODEL, "gpt-live-1.1");
+  assert.equal(resolveSelectedVoiceModel(undefined), "gpt-live-1.1");
+  assert.deepEqual(availableRealtimeModels(), ["gpt-realtime-mini", "gpt-live-1.1"]);
+  for (const primary of PRIMARY_MODELS) {
+    assert.deepEqual(availableRealtimeModels(primary), ["gpt-realtime-mini", primary]);
+    for (const selected of [undefined, null, "gpt-realtime-2", "gpt-live-1.1"]) {
+      assert.equal(resolveSelectedVoiceModel(selected, primary), primary);
+    }
+    assert.equal(resolveSelectedVoiceModel("gpt-realtime-mini", primary), "gpt-realtime-mini");
+    for (const unknown of ["", "unknown-model", "gpt-live-1.1 ", "GPT-LIVE-1.1", "constructor", "toString"]) {
+      assert.throws(() => resolveSelectedVoiceModel(unknown, primary), /UNSUPPORTED_REALTIME_MODEL/);
+    }
   }
-  assert.equal(canUseRealtimeModel("gpt-live-1.1", "", " , "), false);
-  assert.equal(canUseRealtimeModel("gpt-live-1.1", "live-user", "other-user, live-user ,last-user"), true);
-  assert.equal(canUseRealtimeModel("gpt-live-1.1", "live-user", "live-user,live-user"), true);
-  assert.deepEqual(availableRealtimeModels("live-user", "other-user, live-user "), [...BASE_MODELS, "gpt-live-1.1"]);
 });
 
-test("profile discovery and updates enforce Live access without changing the new-profile default", async (t) => {
+test("profile discovery and updates use the global primary without changing other settings", async (t) => {
   const original = {
     findUser: prisma.user.findUnique,
     findProfile: prisma.assistantProfile.findUnique,
     listProfiles: prisma.assistantProfile.findMany,
     transaction: prisma.$transaction,
-    allowlist: env.OPENAI_LIVE_ALLOWED_USER_IDS,
+    primaryModel: env.VOICE_PRIMARY_MODEL,
     openAiKey: env.OPENAI_API_KEY,
     openAiBaseUrl: env.OPENAI_BASE_URL,
     openAiProxy: env.OPENAI_PROXY_URL,
     socksProxy: env.SOCKS_PROXY_URL
   };
-  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
+  env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
   env.OPENAI_API_KEY = "local-test-key";
   env.OPENAI_PROXY_URL = undefined;
   env.SOCKS_PROXY_URL = undefined;
-  const user = { id: "live-user", phone: "+79990000001", authVersion: 0 };
+  const user = { id: "primary-user", phone: "+79990000001", authVersion: 0 };
   const payload = {
-    title: "Live access test",
+    title: "Primary model test",
     businessName: "Test business",
     prompt: "Answer service questions briefly and politely.",
     greetingText: "Hello, how can I help?",
-    voice: "alloy",
+    voice: "marin",
     forwardingEnabled: true,
-    maxDialogSeconds: 120
+    forwardingOnComplete: false,
+    forwardingOnStalemate: true,
+    maxDialogSeconds: 600
   };
   const storedProfile = (realtimeModel: string) => ({
-    id: "live-profile", userId: user.id, mode: CallDirection.INBOUND,
+    id: "primary-profile", userId: user.id, mode: CallDirection.INBOUND,
     status: ProfileStatus.ACTIVE, forwardingPhone: user.phone,
-    forwardingOnComplete: true, forwardingOnStalemate: true,
-    realtimeModel, reservedNumber: null, _count: { callLogs: 0 }, ...payload,
+    realtimeModel, reservedNumberId: "reserved-number", reservedNumber: {
+      id: "reserved-number", number: "+79952225213", assigned: true
+    },
+    _count: { callLogs: 7 }, ...payload,
     greetingAudioCache: { cacheKey: createGreetingAudioCacheKey(payload.greetingText, payload.voice) }
   });
   type StoredProfile = ReturnType<typeof storedProfile>;
@@ -84,7 +92,8 @@ test("profile discovery and updates enforce Live access without changing the new
     },
     greetingAudioCache: {
       create: async () => { greetingWrites += 1; return {}; },
-      upsert: async () => { greetingWrites += 1; return {}; }
+      upsert: async () => { greetingWrites += 1; return {}; },
+      deleteMany: async () => ({ count: 0 })
     }
   } as unknown as Prisma.TransactionClient;
   prisma.$transaction = (async (callback: (client: Prisma.TransactionClient) => Promise<unknown>) => callback(tx)) as unknown as typeof original.transaction;
@@ -106,7 +115,7 @@ test("profile discovery and updates enforce Live access without changing the new
     prisma.assistantProfile.findUnique = original.findProfile;
     prisma.assistantProfile.findMany = original.listProfiles;
     prisma.$transaction = original.transaction;
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = original.allowlist;
+    env.VOICE_PRIMARY_MODEL = original.primaryModel;
     env.OPENAI_API_KEY = original.openAiKey;
     env.OPENAI_BASE_URL = original.openAiBaseUrl;
     env.OPENAI_PROXY_URL = original.openAiProxy;
@@ -122,116 +131,164 @@ test("profile discovery and updates enforce Live access without changing the new
   const discover = async () => {
     const response = await fetch(`${baseUrl}/profiles/me`, { headers });
     assert.equal(response.status, 200);
-    return await response.json() as { availableRealtimeModels: string[] };
+    return await response.json() as {
+      primaryRealtimeModel: string;
+      availableRealtimeModels: string[];
+      profiles: { inbound: StoredProfile | null };
+    };
   };
   const save = (realtimeModel?: string) => fetch(`${baseUrl}/profiles/inbound`, {
-    method: "PUT", headers, body: JSON.stringify({ ...payload, ...(realtimeModel ? { realtimeModel } : {}) })
+    method: "PUT", headers,
+    body: JSON.stringify({ ...payload, ...(realtimeModel !== undefined ? { realtimeModel } : {}) })
   });
+  const readSavedProfile = async (response: Response) => {
+    const body = await response.json() as { profile: StoredProfile; primaryRealtimeModel: string };
+    assert.equal(body.primaryRealtimeModel, env.VOICE_PRIMARY_MODEL);
+    return body.profile;
+  };
 
-  await t.test("GET includes Live only for an exact allowed ID", async () => {
-    assert.deepEqual((await discover()).availableRealtimeModels, BASE_MODELS);
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = "live-user-extra";
-    assert.deepEqual((await discover()).availableRealtimeModels, BASE_MODELS);
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = "other-user, live-user ";
-    assert.deepEqual((await discover()).availableRealtimeModels, [...BASE_MODELS, "gpt-live-1.1"]);
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = "";
-  });
-
-  await t.test("disabled Live selection and retained Live profiles fail before TTS or writes", async () => {
-    for (const existing of [null, storedProfile("gpt-realtime-2"), storedProfile("gpt-live-1.1")]) {
-      profile = existing;
-      assert.equal((await save("gpt-live-1.1")).status, 403);
+  await t.test("GET exposes exactly two choices and normalizes primary aliases without writing", async () => {
+    for (const primary of PRIMARY_MODELS) {
+      env.VOICE_PRIMARY_MODEL = primary;
+      for (const stored of ["gpt-realtime-2", "gpt-live-1.1", "gpt-realtime-mini"]) {
+        profile = storedProfile(stored);
+        const before = structuredClone(profile);
+        const result = await discover();
+        const expected = stored === "gpt-realtime-mini" ? stored : primary;
+        assert.equal(result.primaryRealtimeModel, primary);
+        assert.deepEqual(result.availableRealtimeModels, ["gpt-realtime-mini", primary]);
+        assert.deepEqual(result.profiles.inbound, { ...before, realtimeModel: expected });
+        assert.deepEqual(profile, before);
+      }
     }
-    profile = storedProfile("gpt-live-1.1");
-    assert.equal((await save()).status, 403);
     assert.equal(writes, 0);
+    assert.equal(speechRequests, 0);
+  });
+
+  await t.test("PUT canonicalizes either primary alias and omitted models while preserving all settings", async () => {
+    for (const primary of PRIMARY_MODELS) {
+      env.VOICE_PRIMARY_MODEL = primary;
+      for (const stored of PRIMARY_MODELS) {
+        for (const selected of [undefined, ...PRIMARY_MODELS]) {
+          profile = storedProfile(stored);
+          const before = structuredClone(profile);
+          const response = await save(selected);
+          assert.equal(response.status, 200);
+          const expected = { ...before, realtimeModel: primary };
+          assert.deepEqual(await readSavedProfile(response), expected);
+          assert.deepEqual(profile, expected);
+        }
+      }
+    }
+    assert.equal(writes, 12);
     assert.equal(greetingWrites, 0);
     assert.equal(speechRequests, 0);
   });
 
-  await t.test("transactional re-read also rejects an omitted model that changed to Live", async () => {
+  await t.test("an omitted model uses the transactional profile rather than a stale read", async () => {
+    env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
     profile = storedProfile("gpt-realtime-2");
-    transactionalProfile = storedProfile("gpt-live-1.1");
-    assert.equal((await save()).status, 403);
-    assert.equal(writes, 0);
+    transactionalProfile = storedProfile("gpt-realtime-mini");
+    const response = await save();
+    assert.equal(response.status, 200);
+    assert.equal((await readSavedProfile(response)).realtimeModel, "gpt-realtime-mini");
     transactionalProfile = undefined;
   });
 
-  await t.test("revoked accounts can switch back to either established model", async () => {
-    for (const model of BASE_MODELS) {
-      profile = storedProfile("gpt-live-1.1");
-      const response = await save(model);
-      assert.equal(response.status, 200);
-      assert.equal(((await response.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, model);
+  await t.test("mini remains selectable and retained under either primary", async () => {
+    for (const primary of PRIMARY_MODELS) {
+      env.VOICE_PRIMARY_MODEL = primary;
+      for (const selected of [undefined, "gpt-realtime-mini"]) {
+        profile = storedProfile("gpt-realtime-mini");
+        const before = structuredClone(profile);
+        const response = await save(selected);
+        assert.equal(response.status, 200);
+        assert.deepEqual(await readSavedProfile(response), before);
+        assert.deepEqual(profile, before);
+      }
     }
-    assert.equal(writes, 2);
+  });
+
+  await t.test("unknown model selections fail validation before TTS or writes", async () => {
+    const beforeWrites = writes;
+    for (const primary of PRIMARY_MODELS) {
+      env.VOICE_PRIMARY_MODEL = primary;
+      for (const selected of ["", "unknown-model", "gpt-live-1.1 ", "constructor"]) {
+        assert.equal((await save(selected)).status, 400);
+      }
+    }
+    assert.equal(writes, beforeWrites);
+    assert.equal(greetingWrites, 0);
     assert.equal(speechRequests, 0);
   });
 
-  await t.test("an allowed account can save Live and retain it when the model is omitted", async () => {
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = "other-user, live-user ";
-    profile = storedProfile("gpt-realtime-2");
-    for (const model of ["gpt-live-1.1", undefined]) {
-      const response = await save(model);
-      assert.equal(response.status, 200);
-      assert.equal(((await response.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
+  await t.test("new profiles default to the configured primary without changing supplied settings", async () => {
+    const beforeSpeech = speechRequests;
+    const beforeGreetingWrites = greetingWrites;
+    for (const primary of PRIMARY_MODELS) {
+      env.VOICE_PRIMARY_MODEL = primary;
+      for (const selected of [undefined, ...PRIMARY_MODELS, "gpt-realtime-mini"]) {
+        profile = null;
+        const response = await save(selected);
+        assert.equal(response.status, 200);
+        const created = await readSavedProfile(response);
+        assert.equal(created.realtimeModel, selected === "gpt-realtime-mini" ? selected : primary);
+        for (const key of Object.keys(payload) as (keyof typeof payload)[]) assert.equal(created[key], payload[key]);
+        assert.equal(created.forwardingPhone, user.phone);
+        assert.equal(created.userId, user.id);
+        assert.equal(created.mode, CallDirection.INBOUND);
+      }
     }
-    assert.equal(writes, 4);
-    assert.equal(speechRequests, 0);
-  });
-
-  await t.test("new profiles keep gpt-realtime-2 by default and create Live only when allowed", async () => {
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = "";
-    profile = null;
-    const defaultResponse = await save();
-    assert.equal(defaultResponse.status, 200);
-    assert.equal(((await defaultResponse.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-realtime-2");
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = user.id;
-    profile = null;
-    const liveResponse = await save("gpt-live-1.1");
-    assert.equal(liveResponse.status, 200);
-    assert.equal(((await liveResponse.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
-    assert.equal(writes, 6);
-    assert.equal(greetingWrites, 2);
-    assert.equal(speechRequests, 2);
+    assert.equal(speechRequests - beforeSpeech, 5);
+    assert.equal(greetingWrites - beforeGreetingWrites, 5);
   });
 });
 
-test("disabled Live outbound jobs are released without attempts, model configuration or billing admission", async (t) => {
+test("outbound jobs normalize either primary alias globally without releasing or billing the job", async (t) => {
   const original = {
     findProfile: prisma.assistantProfile.findUnique,
     findContactName: prisma.phoneContactName.findUnique,
     findContact: prisma.outboundContact.findUnique,
     updateContact: prisma.outboundContact.update,
     transaction: prisma.$transaction,
-    allowlist: env.OPENAI_LIVE_ALLOWED_USER_IDS,
+    primaryModel: env.VOICE_PRIMARY_MODEL,
     voiceToken: env.VOICE_SERVICE_TOKEN,
     testCallerId: env.TEST_CALLER_ID
   };
-  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
-  env.VOICE_SERVICE_TOKEN = "test-live-outbound-token-00000000000000";
+  env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
+  env.VOICE_SERVICE_TOKEN = "test-primary-outbound-token-00000000000000";
   env.TEST_CALLER_ID = undefined;
   const number = {
-    number: "+79952225213", assigned: true,
+    id: "reserved-number", providerDid: "did_79952225213", number: "+79952225213", assigned: true,
     sipLine: {
       enabled: true, asteriskEndpoint: "callsec-sip-79952225213", server: "sip.novofon.ru",
       port: 5061, transport: "tls", updatedAt: new Date()
     }
   };
   const candidate = {
-    id: "live-contact", userId: "live-user", phone: "+79990000002", attempts: 2,
+    id: "primary-contact", userId: "primary-user", phone: "+79990000002", attempts: 2,
     callMode: CallDirection.OUTBOUND, nextAttemptAt: null,
     user: {
       phone: "+79990000001", numberRentExpiresAt: new Date(Date.now() + 86400_000),
       profiles: [{ reservedNumber: number }]
     }
   };
+  const profile = {
+    id: "primary-profile", userId: candidate.userId, mode: CallDirection.OUTBOUND, status: ProfileStatus.ACTIVE,
+    realtimeModel: "gpt-realtime-2", title: "Primary outbound", businessName: "Test business",
+    prompt: "Answer service questions briefly and politely.", greetingText: "Hello, how can I help?",
+    voice: "marin", maxDialogSeconds: 600, greetingAudioCache: null, reservedNumber: number,
+    forwardingEnabled: true, forwardingOnComplete: false, forwardingOnStalemate: true, forwardingPhone: candidate.user.phone,
+    user: {
+      id: candidate.userId, ...candidate.user, timeZone: "Europe/Moscow", rubleBalanceKopecks: 10000,
+      googleAccount: null, telegramAccount: null
+    }
+  };
   const releaseWrites: Record<string, unknown>[] = [];
   const claimWrites: Record<string, unknown>[] = [];
   prisma.assistantProfile.findUnique = (async ({ include }: { include?: unknown }) => include
-    ? { id: "live-profile", userId: candidate.userId, realtimeModel: "gpt-live-1.1", status: ProfileStatus.ACTIVE }
-    : { reservedNumber: number }) as unknown as typeof original.findProfile;
-  prisma.phoneContactName.findUnique = (async () => null) as unknown as typeof original.findContactName;
+    ? profile : { reservedNumber: number }) as unknown as typeof original.findProfile;
+  prisma.phoneContactName.findUnique = (async () => ({ name: "Test customer" })) as unknown as typeof original.findContactName;
   prisma.outboundContact.findUnique = (async () => ({ id: candidate.id, attempts: candidate.attempts })) as unknown as typeof original.findContact;
   prisma.outboundContact.update = (async ({ data }: { data: Record<string, unknown> }) => {
     releaseWrites.push(data);
@@ -259,26 +316,43 @@ test("disabled Live outbound jobs are released without attempts, model configura
     prisma.outboundContact.findUnique = original.findContact;
     prisma.outboundContact.update = original.updateContact;
     prisma.$transaction = original.transaction;
-    env.OPENAI_LIVE_ALLOWED_USER_IDS = original.allowlist;
+    env.VOICE_PRIMARY_MODEL = original.primaryModel;
     env.VOICE_SERVICE_TOKEN = original.voiceToken;
     env.TEST_CALLER_ID = original.testCallerId;
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const response = await fetch(`http://127.0.0.1:${address.port}/internal/voice/outbound/next`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-voice-service-token": env.VOICE_SERVICE_TOKEN! },
-    body: "{}"
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, job: null });
-  assert.equal(claimWrites.length, 1);
-  assert.equal(claimWrites[0]?.queuedForCall, true);
-  assert.equal(releaseWrites.length, 1);
-  assert.equal(releaseWrites[0]?.queuedForCall, false);
-  assert.equal(releaseWrites[0]?.activeCallUuid, null);
-  assert.equal(releaseWrites[0]?.activeCallStartedAt, null);
-  assert.equal(Object.hasOwn(releaseWrites[0]!, "attempts"), false);
-  assert.ok(releaseWrites[0]?.nextAttemptAt instanceof Date);
+  for (const primary of PRIMARY_MODELS) {
+    env.VOICE_PRIMARY_MODEL = primary;
+    for (const stored of [...PRIMARY_MODELS, "gpt-realtime-mini"]) {
+      profile.realtimeModel = stored;
+      const response: Response = await fetch(`http://127.0.0.1:${address.port}/internal/voice/outbound/next`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-voice-service-token": env.VOICE_SERVICE_TOKEN! },
+        body: "{}"
+      });
+      assert.equal(response.status, 200);
+      const result = await response.json() as { ok: boolean; job: { id: string; attempts: number }; profile: Record<string, unknown> };
+      assert.equal(result.ok, true);
+      assert.equal(result.job.id, candidate.id);
+      assert.equal(result.job.attempts, candidate.attempts);
+      assert.equal(result.profile.realtimeModel, stored === "gpt-realtime-mini" ? stored : primary);
+      assert.equal(result.profile.voice, profile.voice);
+      assert.equal(result.profile.instructions, profile.prompt);
+      assert.equal(result.profile.greetingText, profile.greetingText);
+      assert.equal(result.profile.maxDialogSeconds, profile.maxDialogSeconds);
+      assert.equal(result.profile.forwardingOnComplete, false);
+      assert.equal(result.profile.forwardingOnStalemate, true);
+      assert.equal(result.profile.forwardPhone, profile.forwardingPhone);
+      assert.equal(result.profile.outboundCallerId, number.number);
+      assert.equal(profile.realtimeModel, stored, "dispatch normalization must not rewrite profile settings");
+    }
+  }
+  assert.equal(claimWrites.length, 6);
+  for (const claim of claimWrites) {
+    assert.deepEqual(claim, { queuedForCall: true, activeCallUuid: null, activeCallStartedAt: null });
+    assert.equal(Object.hasOwn(claim, "attempts"), false);
+  }
+  assert.equal(releaseWrites.length, 0);
 });

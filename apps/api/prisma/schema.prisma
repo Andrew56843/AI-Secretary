@@ -75,7 +75,7 @@ model AssistantProfile {
   forwardingEnabled Boolean            @default(true)
   forwardingOnComplete Boolean         @default(true)
   forwardingOnStalemate Boolean        @default(true)
-  realtimeModel   String              @default("gpt-realtime-2")
+  realtimeModel   String              @default("gpt-live-1.1")
   voice           String              @default("alloy")
   maxDialogSeconds Int                 @default(120)
   status           ProfileStatus       @default(ACTIVE)

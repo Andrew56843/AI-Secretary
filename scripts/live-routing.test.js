@@ -26,15 +26,15 @@ const cleanupCode = section('  function cleanup(', '\n  function openLive()');
 const meanAbsCode = section('function meanAbsPcm16(', '\nfunction clampPcm16(');
 const upsampleCode = section('function upsample8kTo24k(', '// ---------- Voice profile config ----------');
 
-function liveFixture({ allowed = ['owner'], userId = 'owner', forwarding = false, redirectAllowed = false } = {}) {
+function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = false, redirectAllowed = false } = {}) {
   let time = 1_000;
   let callbacks;
   const calls = { hangups: [], redirects: [], transcripts: [], audio: [], errors: [], closes: 0, starts: 0, cleared: 0 };
   const timers = [];
   const context = {
     Buffer,
-    CONFIG: { liveAllowedUserIds: allowed, openAiApiKey: 'local-test', liveBackendModel: 'test-backend', wsCloseAfterNoSessionMs: 1000 },
-    clientCfg: { realtimeModel: 'gpt-live-1.1', userId, voice: 'marin', autoGreeting: true, greetingText: 'Hello.', forwardingEnabled: forwarding },
+    CONFIG: { openAiApiKey: 'local-test', liveBackendModel: 'test-backend', wsCloseAfterNoSessionMs: 1000 },
+    clientCfg: { realtimeModel: 'gpt-live-1.1', userId, assistantProfileId: profileId, voice: 'marin', autoGreeting: true, greetingText: 'Hello.', forwardingEnabled: forwarding },
     meta: { platformProfile: { forwardingEnabled: forwarding } },
     closed: false, redirectRequested: false, sessionReady: false,
     liveSession: null, liveCallState: null, liveStateTimer: null, livePendingActions: 0,
@@ -92,13 +92,24 @@ test('only the exact Live model selects Live; existing model defaults keep their
   }
 });
 
-test('Live owner allowlist fails closed when empty, unmatched or missing identity', () => {
-  for (const options of [{ allowed: [] }, { userId: 'other' }, { userId: null }, { userId: '' }]) {
+test('default voice model follows primary configuration without remapping a frozen model', () => {
+  const configCode = section('function baseVoiceConfig()', '// ---------- Metadata registry ----------');
+  for (const primary of ['gpt-live-1.1', 'gpt-realtime-2']) {
+    const resolve = vm.runInNewContext(`${configCode}\nresolveClientConfig`, { CONFIG: { realtimeModel: primary } });
+    assert.equal(resolve({ startAuthorized: true, platformProfile: { userId: 'owner' } }).realtimeModel, primary);
+    assert.equal(resolve({ startAuthorized: true, platformProfile: { realtimeModel: 'gpt-realtime-2' } }).realtimeModel, 'gpt-realtime-2');
+    assert.equal(resolve({ startAuthorized: true, platformProfile: { realtimeModel: 'gpt-live-1.1' } }).realtimeModel, 'gpt-live-1.1');
+  }
+});
+
+test('Live requires an authorized identity and is available to every account', () => {
+  for (const options of [{ userId: null }, { userId: '' }, { profileId: null }, { profileId: '' }]) {
     const f = liveFixture(options);
     assert.equal(f.calls.starts, 0);
     assert.equal(f.options(), undefined);
-    assert.deepEqual(f.calls.hangups, [{ reason: 'live_not_enabled', skipFinalLog: false }]);
+    assert.deepEqual(f.calls.hangups, [{ reason: 'live_not_authorized', skipFinalLog: false }]);
   }
+  assert.equal(liveFixture({ userId: 'another-account' }).calls.starts, 1);
   const f = liveFixture();
   assert.equal(f.calls.starts, 1);
   assert.equal(f.context.sessionReady, false);
@@ -219,6 +230,55 @@ test('Live provider failure hangs up when an authorized transfer route is unavai
   assert.equal(f.calls.closes, 1);
   f.options().onClose({ expected: false, code: 1006 });
   assert.equal(f.calls.hangups.length, 1);
+});
+
+test('one-second inbound forwarding clears queued Live audio and blocks late output during startup or after ready', () => {
+  const timerCode = section('        const configuredForwardAfterMs = ', '\n        log(\'[UUID]\'');
+  const clearCode = section('  function clearOutboundAudio(', '\n  function queuePcm8ToAsterisk(');
+  for (const ready of [false, true]) {
+    const f = liveFixture({ forwarding: true, redirectAllowed: true });
+    const scheduled = [], canceled = [], ordering = [];
+    Object.assign(f.context, {
+      pendingFinalHangupReason: null, finalHangupTimer: null,
+      outboundAssemble: Buffer.alloc(100), outboundNextFrameAtMs: 0,
+      outboundUnderflowStartedAtMs: 0, outboundHasStarted: true,
+      outboundTimers: new Set(['queued-output-timer']), outboundGeneration: 3, outboundPumping: true,
+      clearTimeout: (timer) => canceled.push(timer),
+      setTimeout: (callback, delay) => { scheduled.push({ callback, delay }); return {}; },
+    });
+    Object.assign(f.context.clientCfg, { direction: 'INBOUND', maxDialogSeconds: 1, forwardAfterMs: 1000 });
+    const clear = vm.runInNewContext(`${clearCode}\nclearOutboundAudio`, f.context);
+    const redirect = f.context.redirectCallToMobile;
+    f.context.clearOutboundAudio = (reason) => { ordering.push('clear'); clear(reason); };
+    f.context.redirectCallToMobile = (reason) => { ordering.push('redirect'); redirect(reason); };
+    vm.runInNewContext(`${isLiveCode}\n${timerCode}`, f.context);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].delay, 1000);
+    if (ready) {
+      f.options().onReady({ audio: { output: { voice: 'marin' } } });
+      f.options().onAudio(Buffer.alloc(960));
+    }
+    assert.equal(f.calls.audio.length, ready ? 1 : 0);
+    f.context.outboundQueue.push(Buffer.alloc(320));
+    const beforeForward = f.calls.audio.length;
+    f.at(2_000);
+    scheduled[0].callback();
+    assert.deepEqual(ordering, ['clear', 'redirect']);
+    assert.deepEqual(canceled, ['queued-output-timer']);
+    assert.equal(f.context.outboundQueue.length, 0);
+    assert.equal(f.context.outboundGeneration, 4);
+    assert.equal(f.context.redirectRequested, true);
+    assert.deepEqual(f.calls.redirects, ['time_limit']);
+    f.options().onReady({ audio: { output: { voice: 'marin' } } });
+    f.options().onAudio(Buffer.alloc(960));
+    f.options().onTranscript({ role: 'assistant', text: 'Late greeting.' });
+    f.options().onTranscript({ role: 'user', text: 'Late caller caption.' });
+    f.at(4_000);
+    f.tick();
+    assert.equal(f.calls.audio.length, beforeForward);
+    assert.equal(f.calls.transcripts.length, 0);
+    assert.equal(f.calls.hangups.length, 0);
+  }
 });
 
 test('AudioSocket cleanup stops Live state and closes its adapter even before session ready', () => {

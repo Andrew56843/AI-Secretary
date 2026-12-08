@@ -44,7 +44,7 @@ test("captures the selected model and direction-specific kopeck rate before a ca
   }
 });
 
-test("Live snapshots preserve the experimental model and original rate after switching back", async () => {
+test("Live snapshots preserve the exact model and original rate after switching back", async () => {
   const original: CallBillingSnapshot = {
     ...identity, realtimeModel: "gpt-live-1.1", rateKopecksPerMinute: 1000,
     createdAt: new Date("2026-11-21T12:00:00Z")
