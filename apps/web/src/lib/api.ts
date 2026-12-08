@@ -19,6 +19,7 @@ import type {
   PhoneVerificationStatusResponse,
   PromptEditHistoryItem,
   ProfilesByMode,
+  RealtimeModel,
   TelegramIntegration,
   UiMode
 } from "../types";
@@ -145,7 +146,7 @@ export function updateMyTimeZone(token: string, timeZone: string) {
 }
 
 export function getMyProfiles(token: string) {
-  return request<{ profiles: ProfilesByMode }>("/api/profiles/me", { token });
+  return request<{ profiles: ProfilesByMode; availableRealtimeModels?: RealtimeModel[] }>("/api/profiles/me", { token });
 }
 
 export function getBilling(token: string) {

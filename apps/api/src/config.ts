@@ -21,6 +21,7 @@ const envSchema = z.object({
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
   RATE_LIMIT_ENABLED: booleanString.default(true),
   OPENAI_API_KEY: optionalString,
+  OPENAI_LIVE_ALLOWED_USER_IDS: optionalString,
   OPENAI_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
   OPENAI_PROXY_URL: optionalString,
   SOCKS_PROXY_URL: optionalString,

@@ -2,8 +2,8 @@ import { CallDirection, type CallBillingSnapshot, type Prisma } from "@prisma/cl
 import { normalizePhone } from "./phone.js";
 
 const MODEL_RATES_KOPECKS_PER_MINUTE: Record<CallDirection, Record<string, number>> = {
-  [CallDirection.INBOUND]: { "gpt-realtime-mini": 500, "gpt-realtime-2": 1000 },
-  [CallDirection.OUTBOUND]: { "gpt-realtime-mini": 700, "gpt-realtime-2": 1200 }
+  [CallDirection.INBOUND]: { "gpt-realtime-mini": 500, "gpt-realtime-2": 1000, "gpt-live-1.1": 1000 },
+  [CallDirection.OUTBOUND]: { "gpt-realtime-mini": 700, "gpt-realtime-2": 1200, "gpt-live-1.1": 1200 }
 };
 
 type CallBillingIdentity = {

@@ -121,6 +121,41 @@ restart the host voice service from the same checkout after active calls end.
 Check the image/container revision labels and health endpoints after each
 deployment.
 
+### Experimental GPT-Live
+
+GPT-Live is a separate voice transport, not a Realtime model alias. It uses
+`wss://api.openai.com/v1/live/sessions` through the existing authenticated proxy.
+Existing profiles and newly provisioned accounts continue to use Realtime.
+No database migration is needed: the model identifier is already stored as text.
+
+Enable only explicitly selected accounts by setting the same comma-separated
+`OPENAI_LIVE_ALLOWED_USER_IDS` in the private API and host voice environments.
+An empty list disables Live. Recreate the API and restart voice only after calls
+and pending post-call work drain. The UI shows the experimental model only to
+allowed users; both API admission and the voice process enforce the restriction.
+`OPENAI_LIVE_BACKEND_MODEL` configures the host's Responses delegation model
+(default `gpt-5.6-luna`). It has separate provider charges. The experimental
+customer tariff remains 10 RUB/min inbound and 12 RUB/min outbound, with the
+selected model and rate frozen in each call's billing snapshot.
+
+Before a test, privately save both profiles, environment files, the deployed Git
+revision and a database backup. Change only the selected outbound profile's
+model to `gpt-live-1.1`; preserve its prompt, greeting, voice, duration and transfer
+rules. The Live model speaks the greeting itself. Do not copy Realtime cached
+audio into its continuously clocked input or replay buffered microphone audio.
+Test one explicitly confirmed owner number, not an existing customer batch.
+Remove its deferred retry after a missed test instead of silently redialing.
+
+For immediate behavioral rollback, wait for the test call to end and save the
+outbound profile with its previous Realtime model. This needs no restart or
+database restore. Keep the independent inbound profile untouched. To disable the
+experiment completely, empty the allowlist in both environments and recreate
+the API/restart voice after calls drain. If rolling back the application revision,
+first return every Live profile to Realtime while the new API is still running;
+the old billing code must never finalize a Live snapshot or an in-flight call.
+Retain the matching images, Git revision, private environment backups and SIP
+configuration. Do not overwrite unrelated production changes such as Caddy.
+
 ### Dedicated SIP Line Rollout
 
 Deploy the dedicated-line changes as one coordinated maintenance operation.

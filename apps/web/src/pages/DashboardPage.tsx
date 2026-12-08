@@ -131,6 +131,7 @@ const CALL_LOGS_PAGE_SIZE = 4;
 const VOICE_PREVIEW_PATH = "/voice-previews";
 const SBP_PHONE = "+79054176285";
 const SBP_PHONE_DISPLAY = "+7 905 417 62 85";
+const DEFAULT_REALTIME_MODELS: RealtimeModel[] = ["gpt-realtime-mini", "gpt-realtime-2"];
 
 const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
   {
@@ -148,6 +149,14 @@ const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
     inboundRateRubPerMinute: 10,
     outboundRateRubPerMinute: 12,
     description: "Основная модель по умолчанию для более живых и ответственных диалогов."
+  },
+  {
+    value: "gpt-live-1.1",
+    title: "gpt-live-1.1",
+    badge: "Экспериментальная",
+    inboundRateRubPerMinute: 10,
+    outboundRateRubPerMinute: 12,
+    description: "Экспериментальная модель. Доступна для ограниченного тестирования."
   }
 ];
 
@@ -622,6 +631,7 @@ function CallRecordingPlayer({ token, logId }: { token: string; logId: string })
 export function DashboardPage({ token, user, onAuthorized, onLogout }: DashboardProps) {
   const [activeMode, setActiveMode] = useState<UiMode>("inbound");
   const [profiles, setProfiles] = useState<ProfilesByMode>({ inbound: null, outbound: null });
+  const [availableRealtimeModels, setAvailableRealtimeModels] = useState<RealtimeModel[]>(DEFAULT_REALTIME_MODELS);
   const [billing, setBilling] = useState<BillingState | null>(null);
   const [billingHistoryOpen, setBillingHistoryOpen] = useState(false);
   const [billingHistory, setBillingHistory] = useState<BillingTransaction[]>([]);
@@ -697,6 +707,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
     async function bootstrap() {
       try {
         setLoading(true);
+        setAvailableRealtimeModels(DEFAULT_REALTIME_MODELS);
         const [
           profilesResult,
           billingResult,
@@ -722,6 +733,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
         }
 
         setProfiles(profilesResult.profiles);
+        setAvailableRealtimeModels(profilesResult.availableRealtimeModels ?? DEFAULT_REALTIME_MODELS);
         setBilling(billingResult.billing);
         setIntegrations(integrationsResult.integrations);
         setLogsByMode({ inbound: inboundLogs.logs, outbound: outboundLogs.logs });
@@ -776,6 +788,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   }, [activeCalls.length]);
 
   const activeProfile = profiles[activeMode];
+  const realtimeModelOptions = REALTIME_MODEL_OPTIONS.filter((option) => availableRealtimeModels.includes(option.value));
   const activeLogsPagination = logsPaginationByMode[activeMode];
   const reservedNumber = billing?.reservedNumber?.number ?? null;
   const selectedVoice = VOICE_OPTIONS.find((option) => option.value === form.voice) ?? VOICE_OPTIONS[0];
@@ -887,6 +900,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   async function refreshProfiles() {
     const result = await getMyProfiles(token);
     setProfiles(result.profiles);
+    setAvailableRealtimeModels(result.availableRealtimeModels ?? DEFAULT_REALTIME_MODELS);
     return result.profiles;
   }
 
@@ -1509,7 +1523,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                 </div>
                 <section className="model-picker" aria-label="Модель разговора">
                   <div className="model-options">
-                    {REALTIME_MODEL_OPTIONS.map((option) => (
+                    {realtimeModelOptions.map((option) => (
                       <label className={form.realtimeModel === option.value ? "model-option active" : "model-option"} key={option.value}>
                         <input
                           type="radio"
@@ -1944,7 +1958,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                 <span>Входящие</span>
                 <span>Исходящие</span>
               </div>
-              {REALTIME_MODEL_OPTIONS.map((option) => (
+              {realtimeModelOptions.map((option) => (
                 <div className="rate-row" key={option.value}>
                   <strong>{option.title}</strong>
                   <span>{formatRubles(option.inboundRateRubPerMinute)}/мин</span>

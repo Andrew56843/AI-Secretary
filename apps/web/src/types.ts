@@ -50,7 +50,7 @@ export type ReservedPhoneNumber = {
   assigned: boolean;
 };
 
-export type RealtimeModel = "gpt-realtime-mini" | "gpt-realtime-2";
+export type RealtimeModel = "gpt-realtime-mini" | "gpt-realtime-2" | "gpt-live-1.1";
 export type RealtimeVoice =
   | "alloy"
   | "ash"

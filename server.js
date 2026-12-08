@@ -34,6 +34,8 @@ const { checkSipLineHealth, isSipRecoveryBlocked } = require('./sip-line-health'
 const { createCallTiming, getCompletedCallSeconds } = require('./call-timing');
 const { createDownsampler24kTo8k } = require('./audio-resampling');
 const { getDueFrameCount, getNextTickDelayMs } = require('./audio-playout');
+const { createLiveVoiceSession } = require('./live-voice');
+const { createLiveCallState } = require('./live-call-state');
 
 const DEFAULT_ASTERISK_OUTGOING_DIR = process.env.ASTERISK_OUTGOING_DIR || '/var/spool/asterisk/outgoing';
 
@@ -68,6 +70,8 @@ const CONFIG = {
   openAiApiKey: process.env.OPENAI_API_KEY || '',
   openAiProxyUrl: process.env.OPENAI_PROXY_URL || process.env.SOCKS_PROXY_URL || '',
   realtimeModel: process.env.REALTIME_MODEL || 'gpt-realtime-2',//
+  liveAllowedUserIds: String(process.env.OPENAI_LIVE_ALLOWED_USER_IDS || '').split(',').map((id) => id.trim()).filter(Boolean),
+  liveBackendModel: process.env.OPENAI_LIVE_BACKEND_MODEL || 'gpt-5.6-luna',
   //realtimeModel: process.env.REALTIME_MODEL || 'gpt-realtime-mini',
   defaultForwardPhone: process.env.DEFAULT_FORWARD_PHONE || process.env.FORWARD_PHONE || '',
 
@@ -2276,6 +2280,13 @@ const audioServer = net.createServer((socket) => {
   let talkAssistantFrames = [];
 
   let ws = null;
+  let liveSession = null;
+  let liveCallState = null;
+  let liveStateTimer = null;
+  let livePendingActions = 0;
+  let liveAudiblePlaybackUntil = 0;
+  let liveFailureHandled = false;
+  let liveInputDroppedMs = 0;
   let sessionReady = false;
   let responseActive = false;
   let cancelRequested = false;
@@ -2317,6 +2328,10 @@ const audioServer = net.createServer((socket) => {
 
   const downsample24to8 = createDownsampler24kTo8k();
   const MAX_PRE_SESSION_INPUT_BYTES = CONFIG.modelSampleRate * 2 * 5;
+
+  function isLiveCall() {
+    return clientCfg.realtimeModel === 'gpt-live-1.1';
+  }
 
   const summary = {
     connId,
@@ -2422,6 +2437,10 @@ const audioServer = net.createServer((socket) => {
     exec(`/usr/bin/sudo /usr/sbin/asterisk -rx ${shellQuote(cliCommand)}`, (err, stdout, stderr) => {
       if (err) {
         logErr('[FWD]', `redirect failed: ${err.message}`);
+        if (isLiveCall()) {
+          summary.escalated = false;
+          requestCallHangup('live_forward_failed', { skipFinalLog: false });
+        }
         return;
       }
 
@@ -2819,7 +2838,7 @@ const audioServer = net.createServer((socket) => {
       assistantPlaybackUntil = Math.max(assistantPlaybackUntil, Date.now()) + CONFIG.asteriskFrameMs;
     }
 
-    const needFrames = outboundHasStarted ? RESUME_BUFFER_FRAMES : START_BUFFER_FRAMES;
+    const needFrames = isLiveCall() ? 1 : outboundHasStarted ? RESUME_BUFFER_FRAMES : START_BUFFER_FRAMES;
 
     if (!outboundPumping && outboundQueue.length >= needFrames) {
       if (outboundUnderflowStartedAtMs) {
@@ -3101,6 +3120,28 @@ const audioServer = net.createServer((socket) => {
     if (!call || handledToolCallIds.has(call.callId)) return;
     handledToolCallIds.add(call.callId);
 
+    const output = await executeCalendarToolCall(call);
+    if (closed) return;
+
+    safeWsSend({
+      type: 'conversation.item.create',
+      item: {
+        type: 'function_call_output',
+        call_id: call.callId,
+        output: JSON.stringify(output),
+      },
+    });
+
+    safeWsSend({
+      type: 'response.create',
+      response: {
+        instructions: output?.assistantInstruction || 'Коротко сообщи клиенту результат календарного действия.',
+        max_output_tokens: clientCfg.maxResponseOutputTokens,
+      },
+    });
+  }
+
+  async function executeCalendarToolCall(call) {
     let output;
     try {
       const args = normalizeCalendarToolArgs(parseToolArguments(call.rawArguments));
@@ -3128,22 +3169,7 @@ const audioServer = net.createServer((socket) => {
       logErr('[CAL]', `tool failed ${call.callId}: ${String(err?.message || err)}`);
     }
 
-    safeWsSend({
-      type: 'conversation.item.create',
-      item: {
-        type: 'function_call_output',
-        call_id: call.callId,
-        output: JSON.stringify(output),
-      },
-    });
-
-    safeWsSend({
-      type: 'response.create',
-      response: {
-        instructions: output?.assistantInstruction || 'Коротко сообщи клиенту результат календарного действия.',
-        max_output_tokens: clientCfg.maxResponseOutputTokens,
-      },
-    });
+    return output;
   }
 
   function cancelActiveResponse(reason = 'barge-in') {
@@ -3163,6 +3189,9 @@ const audioServer = net.createServer((socket) => {
     closed = true;
     callTiming.finish(ts());
     summary.closeReason = closeReason;
+    if (liveStateTimer) clearInterval(liveStateTimer);
+    liveCallState?.stop();
+    liveSession?.close().catch((err) => logErr('[LIVE]', `finalization failed: ${err.message}`));
 
     clearOutboundAudio('cleanup');
 
@@ -3222,6 +3251,146 @@ const audioServer = net.createServer((socket) => {
     if (sessionDir) {
       log('[CALL]', `saved ${sessionDir}`);
     }
+  }
+
+  function openLive() {
+    if (liveSession || closed) return;
+    if (!CONFIG.liveAllowedUserIds.includes(String(clientCfg.userId || '')) || !proxyAgent || !CONFIG.openAiApiKey) {
+      logErr('[LIVE]', 'Live is not enabled for this account or its proxy is unavailable');
+      requestCallHangup('live_not_enabled', { skipFinalLog: false });
+      return;
+    }
+    const runtimeInstructions = buildSessionUpdate(clientCfg, meta).session.instructions;
+    const tools = isCalendarToolEnabled(clientCfg) ? [buildCalendarToolDefinition()] : [];
+    if (clientCfg.forwardingEnabled === true && meta?.platformProfile?.forwardingEnabled === true) {
+      tools.push({
+        type: 'function', name: 'callsec_transfer_to_human',
+        description: 'Transfer this call to its authorized owner only when the caller explicitly requests a human or the profile explicitly requires a transfer.',
+        parameters: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'], additionalProperties: false },
+      });
+    }
+    tools.push({
+      type: 'function', name: 'callsec_end_call',
+      description: 'Request call completion only after the caller confirms that all questions are resolved or explicitly asks to end the call. The voice assistant must then say goodbye before the application disconnects.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    });
+    liveCallState = createLiveCallState({
+      isFinalText: isAssistantFinalText,
+      onTranscript(role, text) {
+        if (role === 'assistant') {
+          commitAssistantTranscript(text, { source: 'live' });
+        } else {
+          summary.turns.user += 1;
+          totalTextSpeech += '\nUser: ' + text;
+          log('[ASR]', text);
+          pushTranscript('user', text, { source: 'live' });
+        }
+      },
+      onFinish(reason) {
+        if (!closed) requestCallHangup(reason, { skipFinalLog: false });
+      },
+    });
+    liveStateTimer = setInterval(() => {
+      if (closed) return;
+      liveCallState.flush();
+      liveCallState.tick({ playbackUntil: liveAudiblePlaybackUntil, backendPending: livePendingActions > 0 || liveSession?.backendPending === true });
+    }, 1000);
+    liveStateTimer.unref?.();
+    const failLive = (reason) => {
+      if (closed || redirectRequested || liveFailureHandled) return;
+      liveFailureHandled = true;
+      sessionReady = false;
+      clearOutboundAudio(reason);
+      if (clientCfg.forwardingEnabled === true) redirectCallToMobile(reason);
+      if (!redirectRequested) requestCallHangup(reason, { skipFinalLog: false });
+      liveSession?.close().catch(() => {});
+    };
+    liveSession = createLiveVoiceSession({
+      apiKey: CONFIG.openAiApiKey,
+      proxyAgent,
+      voice: clientCfg.voice,
+      backendModel: CONFIG.liveBackendModel,
+      startHandshakeTimeout: CONFIG.wsCloseAfterNoSessionMs,
+      instructions: [runtimeInstructions,
+        'Live conversation policy: Speak Russian. Listen while speaking; stop or shorten speech naturally when interrupted. Do not invent actions or claim that a booking or transfer succeeded without a backend result.',
+        'Delegate calendar requests, explicit human-transfer requests, and call completion to the backend. After the caller confirms all questions are resolved, delegate call completion, then say one short goodbye. If the caller corrects anything, continue helping instead.',
+      ].join('\n\n'),
+      backendInstructions: [runtimeInstructions,
+        'You are the task backend, not the speaking voice. Preserve all business rules and confirmation requirements. Use only the provided tools. Return verified facts, outcomes, or one necessary question for the voice assistant. Never treat a request as already completed.',
+        'Use callsec_end_call only after explicit caller confirmation that the conversation is finished. After its success instruct the voice assistant to say a brief goodbye. Use callsec_transfer_to_human only under the profile transfer rules or an explicit caller request.',
+      ].join('\n\n'),
+      tools,
+      greetingText: clientCfg.autoGreeting ? clientCfg.greetingText : '',
+      greetingPlayed: false,
+      onReady(session) {
+        if (closed) return;
+        if (session.audio?.output?.voice && session.audio.output.voice !== clientCfg.voice) {
+          failLive('live_voice_mismatch');
+          return false;
+        }
+        sessionReady = true;
+        summary.confirmedVoice = session.audio?.output?.voice || clientCfg.voice;
+        summary.greetingSource = clientCfg.autoGreeting ? 'live' : null;
+        log('[LIVE]', `session.started model=gpt-live-1.1 voice=${summary.confirmedVoice}`);
+        persistMeta();
+      },
+      onAudio(pcm24) {
+        if (closed || redirectRequested) return;
+        summary.pcm24BytesFromOpenAI += pcm24.length;
+        const audible = liveCallState.noteOutputAudio(pcm24);
+        responseAudioDone = true;
+        queuePcm8ToAsterisk(downsample24to8(pcm24));
+        if (audible) liveAudiblePlaybackUntil = assistantPlaybackUntil;
+        if (outboundQueue.length > 100) failLive('live_playback_overrun');
+      },
+      onTranscript({ role, text }) {
+        if (!closed && !redirectRequested) {
+          if (role === 'user' && text.trim()) liveCallState.noteInputSpeech();
+          liveCallState.noteTranscriptDelta(role, text);
+        }
+      },
+      onUsage(usage) {
+        summary.openaiUsage.push({ ts: nowIso(), provider: 'live_voice', usage });
+        persistMeta();
+      },
+      onBackendUsage(usage) {
+        summary.openaiUsage.push({ ts: nowIso(), provider: 'live_backend', usage });
+      },
+      onInputDrop({ milliseconds }) {
+        liveInputDroppedMs += milliseconds;
+        summary.liveInputDroppedMs = liveInputDroppedMs;
+        logErr('[LIVE]', `input backlog dropped ${milliseconds}ms; total=${liveInputDroppedMs}ms`);
+        if (liveInputDroppedMs >= 2000) failLive('live_input_overrun');
+      },
+      async onToolCall(call) {
+        if (closed || redirectRequested) return { ok: false, error: 'CALL_ENDED' };
+        livePendingActions += 1;
+        try {
+          if (call.name === 'callsec_calendar_action') {
+            return await executeCalendarToolCall({ callId: call.callId, rawArguments: call.arguments });
+          }
+          if (call.name === 'callsec_transfer_to_human' && clientCfg.forwardingEnabled === true) {
+            clearOutboundAudio('live_human_transfer');
+            redirectCallToMobile('live_human_transfer');
+            return { ok: redirectRequested, transferRequested: redirectRequested };
+          }
+          if (call.name === 'callsec_end_call') {
+            liveCallState.requestFinish('live_assistant_completed');
+            return { ok: true, assistantInstruction: 'Коротко попрощайся. Не утверждай, что звонок уже отключён.' };
+          }
+          return { ok: false, error: 'UNSUPPORTED_TOOL' };
+        } finally { livePendingActions -= 1; }
+      },
+      onError(error) {
+        logErr('[LIVE]', `${error.code || 'error'}: ${error.message}`);
+        failLive('live_provider_error');
+      },
+      onClose(result) {
+        log('[LIVE]', `close expected=${result.expected} code=${result.code}`);
+        if (!result.expected) failLive('live_connection_closed');
+      },
+    });
+    liveSession.start().catch(() => failLive('live_start_failed'));
   }
 
   function openRealtime() {
@@ -3569,14 +3738,22 @@ const audioServer = net.createServer((socket) => {
 
         initFiles();
 
-        const forwardAfterMs = Number.isFinite(Number(clientCfg.forwardAfterMs))
+        const configuredForwardAfterMs = Number.isFinite(Number(clientCfg.forwardAfterMs))
             ? Number(clientCfg.forwardAfterMs)
             : CONFIG.forwardAfterMs;
+        const forwardAfterMs = isLiveCall()
+            ? Math.max(1000, Math.min(600_000, (Number(clientCfg.maxDialogSeconds) || 90) * 1000))
+            : configuredForwardAfterMs;
         if (forwardAfterMs > 0) {
           forwardTimer = setTimeout(() => {
+            if (isLiveCall() && clientCfg.forwardingEnabled !== true) {
+              requestCallHangup('time_limit', { skipFinalLog: false });
+              return;
+            }
             log('[FWD]', 'time limit reached, redirecting call');
             clearOutboundAudio('forward_to_mobile');
             redirectCallToMobile('time_limit');
+            if (isLiveCall() && !redirectRequested) requestCallHangup('time_limit', { skipFinalLog: false });
           }, forwardAfterMs);
         }
 
@@ -3586,8 +3763,12 @@ const audioServer = net.createServer((socket) => {
         }
 
         persistMeta();
-        playCachedGreeting();
-        openRealtime();
+        if (isLiveCall()) {
+          openLive();
+        } else {
+          playCachedGreeting();
+          openRealtime();
+        }
         continue;
       }
 
@@ -3605,7 +3786,12 @@ const audioServer = net.createServer((socket) => {
 
         const inputPcm8 = applyPcm16Gain(payload, CONFIG.inputPcmGain);
         const pcm24 = upsample8kTo24k(inputPcm8);
-        if (ws && ws.readyState === WebSocket.OPEN && sessionReady) {
+        if (isLiveCall()) {
+          if (level >= CONFIG.forceBargeInPcmThreshold) liveCallState?.noteInputSpeech();
+          if (sessionReady && !closed && !redirectRequested && liveSession?.sendAudio(pcm24)) {
+            summary.pcm24BytesToOpenAI += pcm24.length;
+          }
+        } else if (ws && ws.readyState === WebSocket.OPEN && sessionReady) {
           summary.pcm24BytesToOpenAI += pcm24.length;
           safeWsSend({
             type: 'input_audio_buffer.append',

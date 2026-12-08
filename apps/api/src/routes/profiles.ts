@@ -6,6 +6,7 @@ import { createGreetingAudioCacheKey, generateGreetingAudioPcm24 } from "../lib/
 import { warmCalendarSchedulePolicy } from "../lib/google-calendar.js";
 import { OpenAiRequestError, postOpenAiJson } from "../lib/openai.js";
 import { prisma } from "../lib/prisma.js";
+import { availableRealtimeModels, canUseRealtimeModel, REALTIME_MODELS } from "../lib/realtime-models.js";
 import { requireAuth } from "../middleware/require-auth.js";
 
 const profilesRouter = Router();
@@ -14,7 +15,7 @@ const modeParamSchema = z.enum(["inbound", "outbound"]).transform((value) =>
   value === "inbound" ? CallDirection.INBOUND : CallDirection.OUTBOUND
 );
 
-const realtimeModelSchema = z.enum(["gpt-realtime-mini", "gpt-realtime-2"]);
+const realtimeModelSchema = z.enum(REALTIME_MODELS);
 const voiceSchema = z.enum(["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"]);
 
 const updateProfileSchema = z.object({
@@ -199,6 +200,7 @@ profilesRouter.get("/me", requireAuth, async (req, res) => {
   });
 
   res.json({
+    availableRealtimeModels: availableRealtimeModels(req.user!.userId, env.OPENAI_LIVE_ALLOWED_USER_IDS),
     profiles: {
       inbound: profiles.find((profile) => profile.mode === CallDirection.INBOUND) ?? null,
       outbound: profiles.find((profile) => profile.mode === CallDirection.OUTBOUND) ?? null
@@ -257,12 +259,18 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
   const existingAudio = await prisma.assistantProfile.findUnique({
     where: { userId_mode: { userId, mode } },
     select: {
+      realtimeModel: true,
       voice: true,
       greetingAudioCache: {
         select: { cacheKey: true }
       }
     }
   });
+  const effectiveModel = payload.realtimeModel ?? existingAudio?.realtimeModel ?? "gpt-realtime-2";
+  if (!canUseRealtimeModel(effectiveModel, userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
+    res.status(403).json({ message: "Экспериментальная модель недоступна для этого аккаунта" });
+    return;
+  }
   const effectiveVoice = payload.voice ?? existingAudio?.voice ?? "alloy";
   const effectiveCacheKey = createGreetingAudioCacheKey(payload.greetingText, effectiveVoice);
   let generatedGreetingAudio: Awaited<ReturnType<typeof generateGreetingAudioPcm24>> | null = null;
@@ -292,6 +300,9 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
       const existing = await tx.assistantProfile.findUnique({
         where: { userId_mode: { userId, mode } }
       });
+      if (!canUseRealtimeModel(payload.realtimeModel ?? existing?.realtimeModel ?? "gpt-realtime-2", userId, env.OPENAI_LIVE_ALLOWED_USER_IDS)) {
+        return null;
+      }
 
       if (!existing) {
         const forwardingRules = resolveForwardingRules(payload);
@@ -356,6 +367,11 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
   );
+
+  if (!profile) {
+    res.status(403).json({ message: "Экспериментальная модель недоступна для этого аккаунта" });
+    return;
+  }
 
   warmCalendarSchedulePolicy(profile.prompt);
 

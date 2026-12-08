@@ -30,8 +30,10 @@ test("captures the selected model and direction-specific kopeck rate before a ca
   for (const [direction, realtimeModel, rate] of [
     [CallDirection.INBOUND, "gpt-realtime-mini", 500],
     [CallDirection.INBOUND, "gpt-realtime-2", 1000],
+    [CallDirection.INBOUND, "gpt-live-1.1", 1000],
     [CallDirection.OUTBOUND, "gpt-realtime-mini", 700],
-    [CallDirection.OUTBOUND, "gpt-realtime-2", 1200]
+    [CallDirection.OUTBOUND, "gpt-realtime-2", 1200],
+    [CallDirection.OUTBOUND, "gpt-live-1.1", 1200]
   ] as const) {
     const f = fixture();
     const result = await captureCallBillingSnapshot(f.tx, { ...identity, direction, realtimeModel });
@@ -40,6 +42,19 @@ test("captures the selected model and direction-specific kopeck rate before a ca
     assert.equal(f.creates, 1);
     assert.deepEqual(f.locks, ["call-billing:call-1"]);
   }
+});
+
+test("Live snapshots preserve the experimental model and original rate after switching back", async () => {
+  const original: CallBillingSnapshot = {
+    ...identity, realtimeModel: "gpt-live-1.1", rateKopecksPerMinute: 1000,
+    createdAt: new Date("2026-11-21T12:00:00Z")
+  };
+  const f = fixture(original);
+  const result = await captureCallBillingSnapshot(f.tx, { ...identity, realtimeModel: "gpt-realtime-2" });
+  assert.equal(result, original);
+  assert.equal(result.realtimeModel, "gpt-live-1.1");
+  assert.equal(result.rateKopecksPerMinute, 1000);
+  assert.equal(f.creates, 0);
 });
 
 test("repeated resolution keeps the original model and historical rate after profile or price changes", async () => {

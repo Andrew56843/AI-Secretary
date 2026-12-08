@@ -109,11 +109,11 @@ function billingFixture(input: { currentModel: string; startedModel?: string; ra
   return { tx, call, entries };
 }
 
-test("mid-call model edits never change the full or mini rate captured at start", async () => {
+test("mid-call model edits never change the model or rate captured at start", async () => {
   for (const direction of [CallDirection.INBOUND, CallDirection.OUTBOUND]) {
-    for (const startedModel of ["gpt-realtime-mini", "gpt-realtime-2"]) {
+    for (const startedModel of ["gpt-realtime-mini", "gpt-realtime-2", "gpt-live-1.1"]) {
       const currentModel = startedModel === "gpt-realtime-2" ? "gpt-realtime-mini" : "gpt-realtime-2";
-      const rate = startedModel === "gpt-realtime-2"
+      const rate = startedModel !== "gpt-realtime-mini"
         ? direction === CallDirection.INBOUND ? 1000 : 1200
         : direction === CallDirection.INBOUND ? 500 : 700;
       const f = billingFixture({ currentModel, startedModel, rate, direction });

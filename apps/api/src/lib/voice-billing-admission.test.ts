@@ -9,12 +9,14 @@ import { prisma } from "./prisma.js";
 test("HTTP admission snapshots billing before marking active and returns the same model after a profile edit", async (t) => {
   const original = {
     voiceToken: env.VOICE_SERVICE_TOKEN, testCaller: env.TEST_CALLER_ID,
+    liveAllowedUserIds: env.OPENAI_LIVE_ALLOWED_USER_IDS,
     findProfile: prisma.assistantProfile.findFirst,
     findInbound: prisma.assistantProfile.findUnique,
     transaction: prisma.$transaction
   };
   env.VOICE_SERVICE_TOKEN = "test-billing-admission-token-00000000000000";
   env.TEST_CALLER_ID = undefined;
+  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
   let currentModel = "gpt-realtime-2";
   let snapshot: CallBillingSnapshot | null = null;
   const events: string[] = [];
@@ -53,6 +55,7 @@ test("HTTP admission snapshots billing before marking active and returns the sam
   t.after(async () => {
     env.VOICE_SERVICE_TOKEN = original.voiceToken;
     env.TEST_CALLER_ID = original.testCaller;
+    env.OPENAI_LIVE_ALLOWED_USER_IDS = original.liveAllowedUserIds;
     prisma.assistantProfile.findFirst = original.findProfile;
     prisma.assistantProfile.findUnique = original.findInbound;
     prisma.$transaction = original.transaction;
@@ -85,4 +88,33 @@ test("HTTP admission snapshots billing before marking active and returns the sam
   assert.equal(((await repeated.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-realtime-2");
   assert.deepEqual(events.slice(4), ["lock", "snapshot-read", "active-call"]);
   assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, 1000);
+
+  currentModel = "gpt-live-1.1";
+  snapshot = null;
+  events.length = 0;
+  for (const allowedUserIds of [undefined, "", "user-11", "*", "+79990000001"]) {
+    env.OPENAI_LIVE_ALLOWED_USER_IDS = allowedUserIds;
+    const denied = await send();
+    assert.equal(denied.status, 403);
+    assert.deepEqual(events, [], "denied Live calls must not freeze billing or activate calls");
+    assert.equal(snapshot, null);
+  }
+
+  env.OPENAI_LIVE_ALLOWED_USER_IDS = " user-1 , user-2 ";
+  const live = await send();
+  assert.equal(live.status, 200);
+  assert.equal(((await live.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
+  assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, 1000);
+  assert.deepEqual(events, ["lock", "snapshot-read", "snapshot-create", "active-call"]);
+
+  currentModel = "gpt-realtime-2";
+  const liveRepeat = await send();
+  assert.equal(liveRepeat.status, 200);
+  assert.equal(((await liveRepeat.json()) as { profile: { realtimeModel: string } }).profile.realtimeModel, "gpt-live-1.1");
+  assert.deepEqual(events.slice(4), ["lock", "snapshot-read", "active-call"]);
+
+  env.OPENAI_LIVE_ALLOWED_USER_IDS = undefined;
+  const revokedRepeat = await send();
+  assert.equal(revokedRepeat.status, 403, "a frozen Live snapshot cannot bypass revoked access after a profile edit");
+  assert.deepEqual(events.slice(7), ["lock", "snapshot-read"]);
 });
