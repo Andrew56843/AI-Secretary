@@ -56,8 +56,8 @@ test("profile discovery and updates use the global primary without changing othe
     forwardingOnStalemate: true,
     maxDialogSeconds: 600
   };
-  const storedProfile = (realtimeModel: string) => ({
-    id: "primary-profile", userId: user.id, mode: CallDirection.INBOUND,
+  const storedProfile = (realtimeModel: string, mode: CallDirection = CallDirection.INBOUND) => ({
+    id: "primary-profile", userId: user.id, mode,
     status: ProfileStatus.ACTIVE, forwardingPhone: user.phone,
     realtimeModel, reservedNumberId: "reserved-number", reservedNumber: {
       id: "reserved-number", number: "+79952225213", assigned: true
@@ -137,9 +137,9 @@ test("profile discovery and updates use the global primary without changing othe
       profiles: { inbound: StoredProfile | null };
     };
   };
-  const save = (realtimeModel?: string) => fetch(`${baseUrl}/profiles/inbound`, {
+  const save = (realtimeModel?: string, voice = payload.voice, mode = "inbound") => fetch(`${baseUrl}/profiles/${mode}`, {
     method: "PUT", headers,
-    body: JSON.stringify({ ...payload, ...(realtimeModel !== undefined ? { realtimeModel } : {}) })
+    body: JSON.stringify({ ...payload, voice, ...(realtimeModel !== undefined ? { realtimeModel } : {}) })
   });
   const readSavedProfile = async (response: Response) => {
     const body = await response.json() as { profile: StoredProfile; primaryRealtimeModel: string };
@@ -241,6 +241,47 @@ test("profile discovery and updates use the global primary without changing othe
     }
     assert.equal(speechRequests - beforeSpeech, 5);
     assert.equal(greetingWrites - beforeGreetingWrites, 5);
+  });
+
+  await t.test("a saved Live-only voice survives reading the Realtime rollback profile", async () => {
+    profile = { ...storedProfile("gpt-live-1.1"), voice: "pearl" };
+    const before = structuredClone(profile);
+    const beforeWrites = writes;
+    env.VOICE_PRIMARY_MODEL = "gpt-realtime-2";
+    assert.deepEqual((await discover()).profiles.inbound, { ...before, realtimeModel: "gpt-realtime-2", voice: "marin" });
+    env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
+    assert.deepEqual((await discover()).profiles.inbound, before);
+    assert.deepEqual(profile, before);
+    assert.equal(writes, beforeWrites);
+  });
+
+  await t.test("both directions accept Live-only voices only when the effective model is Live", async () => {
+    for (const mode of ["inbound", "outbound"] as const) {
+      profile = storedProfile("gpt-live-1.1", mode === "inbound" ? CallDirection.INBOUND : CallDirection.OUTBOUND);
+      env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
+      const stored = await save("gpt-live-1.1", "pearl", mode);
+      assert.equal(stored.status, 200);
+      assert.equal((await readSavedProfile(stored)).voice, "pearl");
+      const beforeWrites = writes;
+      const beforeSpeech = speechRequests;
+      assert.equal((await save("gpt-realtime-mini", "pearl", mode)).status, 400);
+      env.VOICE_PRIMARY_MODEL = "gpt-realtime-2";
+      assert.equal((await save("gpt-live-1.1", "pearl", mode)).status, 400);
+      assert.equal(writes, beforeWrites);
+      assert.equal(speechRequests, beforeSpeech);
+    }
+  });
+
+  await t.test("a concurrent model switch cannot save a voice incompatible with the transactional model", async () => {
+    env.VOICE_PRIMARY_MODEL = "gpt-live-1.1";
+    profile = storedProfile("gpt-live-1.1");
+    transactionalProfile = storedProfile("gpt-realtime-mini");
+    const beforeWrites = writes;
+    const beforeSpeech = speechRequests;
+    assert.equal((await save(undefined, "pearl")).status, 409);
+    assert.equal(writes, beforeWrites);
+    assert.equal(speechRequests, beforeSpeech);
+    transactionalProfile = undefined;
   });
 });
 

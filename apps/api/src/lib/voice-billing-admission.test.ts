@@ -32,7 +32,8 @@ test("new calls resolve the primary model in both directions while admitted UUID
   const profile = {
     id: "profile-1", userId: "user-1", status: ProfileStatus.ACTIVE,
     title: "Test profile", businessName: null, prompt: "", greetingText: "Test greeting",
-    voice: "marin", maxDialogSeconds: 1, greetingAudioCache: null, reservedNumber: number,
+    voice: "pearl", maxDialogSeconds: 1,
+    greetingAudioCache: { voice: "pearl", model: "gpt-4o-mini-tts", pcm24: Buffer.from([0, 0]) }, reservedNumber: number,
     forwardingEnabled: true, forwardingOnComplete: true, forwardingOnStalemate: true, forwardingPhone: "+79990000001",
     user: {
       id: "user-1", phone: "+79990000001", timeZone: "Europe/Moscow", rubleBalanceKopecks: 10000,
@@ -88,7 +89,7 @@ test("new calls resolve the primary model in both directions while admitted UUID
       ...(direction === CallDirection.OUTBOUND ? { outboundContactId: "contact-1" } : {})
     })
   });
-  type VoiceProfile = { realtimeModel: string; voice: string; maxDialogSeconds: number; forwardAfterMs: number };
+  type VoiceProfile = { realtimeModel: string; voice: string; greetingAudio: unknown; maxDialogSeconds: number; forwardAfterMs: number };
 
   let sequence = 0;
   for (const callDirection of [CallDirection.INBOUND, CallDirection.OUTBOUND]) {
@@ -108,7 +109,8 @@ test("new calls resolve the primary model in both directions while admitted UUID
         assert.equal(first.status, 200);
         const firstProfile = ((await first.json()) as { profile: VoiceProfile }).profile;
         assert.equal(firstProfile.realtimeModel, expectedModel);
-        assert.equal(firstProfile.voice, "marin");
+        assert.equal(firstProfile.voice, expectedModel === "gpt-live-1.1" ? "pearl" : "marin");
+        assert.equal(firstProfile.greetingAudio, null);
         assert.equal(firstProfile.maxDialogSeconds, 1);
         assert.equal(firstProfile.forwardAfterMs, 1000);
         assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, expectedRate);
@@ -122,7 +124,10 @@ test("new calls resolve the primary model in both directions while admitted UUID
         events.length = 0;
         const repeated = await send();
         assert.equal(repeated.status, 200);
-        assert.equal(((await repeated.json()) as { profile: VoiceProfile }).profile.realtimeModel, expectedModel);
+        const repeatedProfile = ((await repeated.json()) as { profile: VoiceProfile }).profile;
+        assert.equal(repeatedProfile.realtimeModel, expectedModel);
+        assert.equal(repeatedProfile.voice, expectedModel === "gpt-live-1.1" ? "pearl" : "marin");
+        assert.equal(repeatedProfile.greetingAudio, null);
         assert.equal((snapshot as CallBillingSnapshot | null)?.rateKopecksPerMinute, expectedRate - 1);
         assert.deepEqual(events, ["lock", "snapshot-read", ...(direction === CallDirection.OUTBOUND ? ["queued-call"] : []), "active-call"]);
       }
@@ -134,4 +139,5 @@ test("new calls resolve the primary model in both directions while admitted UUID
   events.length = 0;
   assert.equal((await send()).status, 409);
   assert.deepEqual(events, ["lock", "snapshot-read"], "an unsupported new selection must not freeze billing or activate calls");
+  assert.equal(profile.voice, "pearl", "runtime fallback must not change the saved voice");
 });

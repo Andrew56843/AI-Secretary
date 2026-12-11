@@ -1,0 +1,208 @@
+{
+  "sourceCommit": "1eb909c4a7c3d2a74e028effa9dcb4f16e87dba3",
+  "sampleRate": 24000,
+  "channels": 1,
+  "activeSpeechTargetDbfs": -24,
+  "previews": [
+    {
+      "voice": "alloy",
+      "sourceSha256": "cae5777e13dfc26d82cdf663a567abd4af2455f96b41ab67c3604b7da064e696",
+      "sha256": "1cd3693ea1cc56477efe0e8854899ccdf2789c04346791b45dfe57838b530cc6",
+      "appliedGainDb": -5.53,
+      "before": {
+        "speechDbfs": -18.469619507295636,
+        "peakDbfs": -2.6856136736114467,
+        "activeMs": 5560,
+        "durationMs": 8064,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.445168693007226,
+        "peakDbfs": -8.696468960758244,
+        "activeMs": 5560,
+        "durationMs": 8065.958333333333,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "ash",
+      "sourceSha256": "c1fe16f608503d392a6d89eb38e387762bbacca719280d9b537b5afe79c30466",
+      "sha256": "bdfc9861084c255f64e36954c071b3319cae0bccce58015ecdd7fd2fbd843f5d",
+      "appliedGainDb": -1.64,
+      "before": {
+        "speechDbfs": -22.36392670617701,
+        "peakDbfs": -5.846351449762592,
+        "activeMs": 6320,
+        "durationMs": 9216,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.448419686710764,
+        "peakDbfs": -7.944365732653811,
+        "activeMs": 6320,
+        "durationMs": 9217.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "ballad",
+      "sourceSha256": "253b9f761e8cbfa30fa0efcf71bf020a04e26f4e4babe78ce7f42a3bfbf8f26a",
+      "sha256": "263d8202658cd26a611b1f5698e30926b36fc4b73cb245279c0aef14368646bc",
+      "appliedGainDb": -0.82,
+      "before": {
+        "speechDbfs": -23.18468071623799,
+        "peakDbfs": -6.833622236461359,
+        "activeMs": 5880,
+        "durationMs": 8904,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.45033163315194,
+        "peakDbfs": -8.107310241455888,
+        "activeMs": 5880,
+        "durationMs": 8905.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "cedar",
+      "sourceSha256": "2896817e97493a98aba4ebf220b75cdb7885c3cb4c061b58b37fb41196d17d0e",
+      "sha256": "fad0aa2638f7a0ae6dc48821f5ffc3cd1848578102244efea2cfaeec7d53dafc",
+      "appliedGainDb": -3.06,
+      "before": {
+        "speechDbfs": -20.94279565168268,
+        "peakDbfs": -2.3620193756625394,
+        "activeMs": 5000,
+        "durationMs": 8208,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.447191829067002,
+        "peakDbfs": -5.876541544218564,
+        "activeMs": 5000,
+        "durationMs": 8209.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "coral",
+      "sourceSha256": "49dc15b4b48d0ca6124d72410c45a3d434becba35b69b713feb842b45af04149",
+      "sha256": "296943bf063a3d1d52155ddaadfd016c44e2f05072e2f2127c6fc97e1ed8ba6a",
+      "appliedGainDb": 3.44,
+      "before": {
+        "speechDbfs": -27.44062625463622,
+        "peakDbfs": -11.123399696575582,
+        "activeMs": 5640,
+        "durationMs": 8664,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.445761556145534,
+        "peakDbfs": -8.128908548366667,
+        "activeMs": 5640,
+        "durationMs": 8665.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "echo",
+      "sourceSha256": "7e80bea84adb692b828161af59b711484c87036a1de73e6cfb8f75597dd86d9e",
+      "sha256": "aa5a3b3709f813eb04b37af437f99c8d7c85ccca055af0cc247dadaf37ea662e",
+      "appliedGainDb": -5.1,
+      "before": {
+        "speechDbfs": -18.90484076165546,
+        "peakDbfs": -5.0875496713779045,
+        "activeMs": 5800,
+        "durationMs": 8400,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.450406161803308,
+        "peakDbfs": -10.63827706713451,
+        "activeMs": 5800,
+        "durationMs": 8401.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "marin",
+      "sourceSha256": "082667012e6193ddc20189bda47e544e360fda2cdabdd4e178fdec4b078443a8",
+      "sha256": "501e326d6a01be5460428ad5eb8e4013771dd92a7866de300cb9c53f4a016a91",
+      "appliedGainDb": -5.23,
+      "before": {
+        "speechDbfs": -18.77425747676005,
+        "peakDbfs": -4.9308898749540715,
+        "activeMs": 5240,
+        "durationMs": 7368,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.44896531920665,
+        "peakDbfs": -10.605860273653228,
+        "activeMs": 5240,
+        "durationMs": 7369.958333333333,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "sage",
+      "sourceSha256": "bebdcb150b27f95538f6f57a93574fb497289c64f88579a5a1831cf98a49e659",
+      "sha256": "8f9cff4ea7b1406cabad511edbf748d5e7de9fa6448701dd27ad57fb1835815c",
+      "appliedGainDb": 6,
+      "before": {
+        "speechDbfs": -31.252298998173135,
+        "peakDbfs": -14.924407064462484,
+        "activeMs": 6400,
+        "durationMs": 9720,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -25.697915271223867,
+        "peakDbfs": -9.389246585975009,
+        "activeMs": 6400,
+        "durationMs": 9721.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "shimmer",
+      "sourceSha256": "39af270261dae350f50ca9bb45a7069dadd0c73ea1a49f308819510fdc9d157c",
+      "sha256": "d38efb8ada56bcf5f2ba2974f8ee6f31c710110bc77073a6a039dd31e82d03ae",
+      "appliedGainDb": -5.84,
+      "before": {
+        "speechDbfs": -18.15525956427415,
+        "peakDbfs": -4.342418937724455,
+        "activeMs": 6000,
+        "durationMs": 8568,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.440435694055246,
+        "peakDbfs": -10.626557041972156,
+        "activeMs": 6000,
+        "durationMs": 8569.958333333334,
+        "clippedSamples": 0
+      }
+    },
+    {
+      "voice": "verse",
+      "sourceSha256": "3ffc98d92cfe0b7d8a3607b8595dd52ad16694f55eb78066e0769f3b15d24464",
+      "sha256": "ab5d832561b1a58452e19acd0ded0fc92a7a802e88b178245b3807acc0677b8c",
+      "appliedGainDb": 0.2,
+      "before": {
+        "speechDbfs": -24.198502141144047,
+        "peakDbfs": -10.509329533166376,
+        "activeMs": 6560,
+        "durationMs": 10104,
+        "clippedSamples": 0
+      },
+      "after": {
+        "speechDbfs": -24.444188737008577,
+        "peakDbfs": -10.757269939117336,
+        "activeMs": 6560,
+        "durationMs": 10105.958333333334,
+        "clippedSamples": 0
+      }
+    }
+  ]
+}

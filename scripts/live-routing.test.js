@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { createLiveCallState } = require('../live-call-state');
 const { createLiveTranscript } = require('../live-transcript');
 const { canForwardCall } = require('../voice-forwarding');
+const { createVoiceLeveler } = require('../voice-level');
 const { createDownsampler24kTo8k } = require('../audio-resampling');
 const { sanitizeRealtimeTranscript } = require('../voice-transcript');
 
@@ -29,7 +30,7 @@ const cleanupCode = section('  function cleanup(', '\n  function openLive()');
 const meanAbsCode = section('function meanAbsPcm16(', '\nfunction clampPcm16(');
 const upsampleCode = section('function upsample8kTo24k(', '// ---------- Voice profile config ----------');
 
-function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = false, forwardingOnComplete = forwarding, forwardingOnStalemate = forwarding, redirectAllowed = false, deferClose = false } = {}) {
+function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = false, forwardingOnComplete = forwarding, forwardingOnStalemate = forwarding, redirectAllowed = false, deferClose = false, voice = 'marin', livePhoneGains = {} } = {}) {
   let time = 1_000;
   let callbacks;
   let releaseClose;
@@ -39,7 +40,7 @@ function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = fal
   const context = {
     Buffer, Date: { now: () => time },
     CONFIG: { openAiApiKey: 'local-test', liveBackendModel: 'test-backend', wsCloseAfterNoSessionMs: 1000 },
-    clientCfg: { realtimeModel: 'gpt-live-1.1', userId, assistantProfileId: profileId, voice: 'marin', autoGreeting: true, greetingText: 'Hello.', forwardingEnabled: forwarding, forwardingOnComplete, forwardingOnStalemate },
+    clientCfg: { realtimeModel: 'gpt-live-1.1', userId, assistantProfileId: profileId, voice, autoGreeting: true, greetingText: 'Hello.', forwardingEnabled: forwarding, forwardingOnComplete, forwardingOnStalemate },
     meta: { platformProfile: { forwardingEnabled: forwarding } },
     closed: false, redirectRequested: false, sessionReady: false,
     liveSession: null, liveCallState: null, liveStateTimer: null, livePendingActions: 0,
@@ -53,7 +54,7 @@ function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = fal
     buildSessionUpdate: () => ({ session: { instructions: 'Account rules.' } }),
     isCalendarToolEnabled: () => false,
     isAssistantFinalText: (text) => /goodbye\./i.test(text),
-    canForwardCall, createLiveTranscript,
+    canForwardCall, createLiveTranscript, createVoiceLeveler, livePhoneGains,
     createLiveCallState: (options) => createLiveCallState({ ...options, now: () => time }),
     commitAssistantTranscript: (text) => calls.transcripts.push(['assistant', text]),
     pushTranscript: (role, text) => calls.transcripts.push([role, text]),
@@ -91,6 +92,19 @@ function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = fal
     drain: async () => { releaseClose?.({ expected: true }); await new Promise(setImmediate); },
   };
 }
+
+test('Live applies the selected voice gain to telephone output without changing PCM timing', () => {
+  const pcm24 = Buffer.alloc(4800);
+  for (let i = 0; i < pcm24.length; i += 2) pcm24.writeInt16LE(Math.round(800 * Math.sin(i / 17)), i);
+  const quiet = liveFixture({ voice: 'quartz', livePhoneGains: { quartz: 6, shimmer: -2 } });
+  const normal = liveFixture({ voice: 'quartz' });
+  quiet.options().onAudio(pcm24);
+  normal.options().onAudio(pcm24);
+  assert.equal(quiet.options().voice, 'quartz');
+  assert.equal(quiet.context.summary.livePhoneGainDb, 6);
+  assert.equal(quiet.calls.audio[0].length, normal.calls.audio[0].length);
+  assert.deepEqual(quiet.calls.audio[0], createVoiceLeveler(6)(normal.calls.audio[0]));
+});
 
 test('only the exact Live model selects Live; existing model defaults keep their transport and greeting', () => {
   const dispatch = section('        if (isLiveCall()) {\n          openLive();', '\n        continue;');

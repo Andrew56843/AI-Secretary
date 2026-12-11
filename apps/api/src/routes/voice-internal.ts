@@ -36,6 +36,7 @@ import { deliverTelegramTranscript } from "../lib/telegram.js";
 import { createProfileTranscriptionPrompt } from "../lib/transcription-context.js";
 import { validateVoiceCallBinding } from "../lib/voice-call-binding.js";
 import { persistVoiceCallCallback } from "../lib/voice-call-callback.js";
+import { resolveCompatibleVoice } from "../lib/voice-catalog.js";
 
 const voiceInternalRouter = Router();
 const STALE_OUTBOUND_QUEUE_MS = 10 * 60 * 1000;
@@ -244,6 +245,10 @@ function mapProfileToVoiceConfig(
   } = {}
 ) {
   const maxDialogSeconds = Math.max(1, profile.maxDialogSeconds);
+  const voice = resolveCompatibleVoice(profile.realtimeModel, profile.voice);
+  const greetingAudioCache = profile.realtimeModel !== "gpt-live-1.1" && profile.greetingAudioCache?.voice === voice
+    ? profile.greetingAudioCache
+    : null;
 
   return {
     assistantProfileId: profile.id,
@@ -253,18 +258,18 @@ function mapProfileToVoiceConfig(
     clientName: profile.businessName ?? profile.title,
     businessName: profile.businessName,
     language: "ru",
-    voice: profile.voice,
+    voice,
     realtimeModel: profile.realtimeModel,
     autoGreeting: true,
     greetingText: profile.greetingText,
     greetingInstruction: createExactGreetingInstruction(profile.greetingText),
-    greetingAudio: profile.greetingAudioCache
+    greetingAudio: greetingAudioCache
       ? {
           encoding: "pcm_s16le",
           sampleRate: 24_000,
-          voice: profile.greetingAudioCache.voice,
-          model: profile.greetingAudioCache.model,
-          pcm24Base64: Buffer.from(profile.greetingAudioCache.pcm24).toString("base64")
+          voice: greetingAudioCache.voice,
+          model: greetingAudioCache.model,
+          pcm24Base64: Buffer.from(greetingAudioCache.pcm24).toString("base64")
         }
       : null,
     instructions: profile.prompt,

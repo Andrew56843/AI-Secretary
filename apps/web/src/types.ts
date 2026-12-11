@@ -52,17 +52,7 @@ export type ReservedPhoneNumber = {
 
 export type RealtimeModel = "gpt-realtime-mini" | "gpt-realtime-2" | "gpt-live-1.1";
 export type PrimaryRealtimeModel = Exclude<RealtimeModel, "gpt-realtime-mini">;
-export type RealtimeVoice =
-  | "alloy"
-  | "ash"
-  | "ballad"
-  | "coral"
-  | "echo"
-  | "sage"
-  | "shimmer"
-  | "verse"
-  | "marin"
-  | "cedar";
+export type RealtimeVoice = string;
 
 export type AssistantProfile = {
   id: string;

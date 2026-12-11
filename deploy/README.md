@@ -160,6 +160,21 @@ voice and generation provenance without credentials. Preserve all selected voice
 identifiers. A one-second incoming transfer limit still forwards after one second;
 it must not be changed merely to demonstrate a different voice model.
 
+The shared `packages/voice-catalog.json` defines 38 built-in Live voices and the
+10 common Realtime choices. API and web images both need this catalog. A Live-only
+voice is not accepted for Mini. During a primary model rollback the call and editor
+use a compatible voice without rewriting the stored profile on read. Deploy the
+catalog, API, web assets and host voice code together; no migration is required.
+
+Preview files are leveled by measured active speech, not by the length of their
+pauses. Validate them with `node scripts/generate-live-voice-previews.cjs --validate`
+and `node scripts/normalize-mini-voice-previews.cjs --validate` (FFmpeg required).
+The Live generator derives `packages/voice-phone-gain.json` from the original
+phone-band captures. Keep those captures private. Live calls apply the fixed,
+bounded gain after downsampling, without buffering, altering microphone audio or
+changing the Mini call path. Calibration from a sample is not a guarantee that
+every utterance will have identical loudness.
+
 Retain previous images, private environment backups and SIP configuration. Never
 overwrite unrelated production changes such as Caddy, delete recordings or reset
 customer queues as part of a model rollout. Do not place an unsolicited test call.

@@ -38,6 +38,9 @@ const { createLiveVoiceSession } = require('./live-voice');
 const { createLiveCallState } = require('./live-call-state');
 const { createLiveTranscript } = require('./live-transcript');
 const { canForwardCall } = require('./voice-forwarding');
+const { createVoiceLeveler } = require('./voice-level');
+const { voices: voiceCatalog } = require('./packages/voice-catalog.json');
+const livePhoneGains = require('./packages/voice-phone-gain.json');
 
 const DEFAULT_ASTERISK_OUTGOING_DIR = process.env.ASTERISK_OUTGOING_DIR || '/var/spool/asterisk/outgoing';
 const primaryVoiceModel = process.env.VOICE_PRIMARY_MODEL || 'gpt-live-1.1';
@@ -1875,7 +1878,10 @@ const SECRETARY_RUNTIME_INSTRUCTIONS = `
 - Только после подтверждения клиента, что всё верно и вопросов нет, закончи явной прощальной фразой.
 `.trim();
 
-const MASCULINE_OR_NEUTRAL_VOICES = new Set(['alloy', 'ash', 'ballad', 'echo', 'sage', 'verse', 'cedar']);
+const MASCULINE_OR_NEUTRAL_VOICES = new Set([
+  'alloy', 'ash', 'ballad', 'echo', 'sage', 'verse', 'cedar',
+  ...voiceCatalog.filter((voice) => voice.liveOnly && voice.presentation === 'masculine').map((voice) => voice.id),
+]);
 
 function buildVoicePersonaInstruction(voice) {
   const normalizedVoice = String(voice || '').trim().toLowerCase();
@@ -3296,6 +3302,9 @@ const audioServer = net.createServer((socket) => {
       requestCallHangup('live_not_authorized', { skipFinalLog: false });
       return;
     }
+    const phoneGainDb = Object.hasOwn(livePhoneGains, clientCfg.voice) ? livePhoneGains[clientCfg.voice] : 0;
+    const levelPhoneAudio = createVoiceLeveler(phoneGainDb);
+    summary.livePhoneGainDb = phoneGainDb;
     const runtimeInstructions = buildSessionUpdate(clientCfg, meta).session.instructions;
     const transferPolicy = [
       `Transfer policy: on confirmed completion=${canForwardCall(clientCfg, 'completion')}; on logical stalemate=${canForwardCall(clientCfg, 'stalemate')}; explicit human request=${canForwardCall(clientCfg, 'explicit_human')}.`,
@@ -3378,7 +3387,7 @@ const audioServer = net.createServer((socket) => {
         summary.pcm24BytesFromOpenAI += pcm24.length;
         const audible = liveCallState.noteOutputAudio(pcm24);
         responseAudioDone = true;
-        queuePcm8ToAsterisk(downsample24to8(pcm24));
+        queuePcm8ToAsterisk(levelPhoneAudio(downsample24to8(pcm24)));
         if (audible) liveAudiblePlaybackUntil = assistantPlaybackUntil;
         if (outboundQueue.length > 100) failLive('live_playback_overrun');
       },

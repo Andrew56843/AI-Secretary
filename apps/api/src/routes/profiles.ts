@@ -7,6 +7,7 @@ import { warmCalendarSchedulePolicy } from "../lib/google-calendar.js";
 import { OpenAiRequestError, postOpenAiJson } from "../lib/openai.js";
 import { prisma } from "../lib/prisma.js";
 import { availableRealtimeModels, resolveSelectedVoiceModel, REALTIME_MODELS } from "../lib/realtime-models.js";
+import { isKnownVoice, isVoiceSupported, resolveCompatibleVoice } from "../lib/voice-catalog.js";
 import { requireAuth } from "../middleware/require-auth.js";
 
 const profilesRouter = Router();
@@ -16,7 +17,7 @@ const modeParamSchema = z.enum(["inbound", "outbound"]).transform((value) =>
 );
 
 const realtimeModelSchema = z.enum(REALTIME_MODELS);
-const voiceSchema = z.enum(["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"]);
+const voiceSchema = z.string().refine(isKnownVoice, "Unknown voice");
 
 const updateProfileSchema = z.object({
   title: z.string().trim().min(2).max(100),
@@ -77,8 +78,9 @@ function includeProfileRelations() {
   } satisfies Prisma.AssistantProfileInclude;
 }
 
-function mapProfileForResponse<T extends { realtimeModel: string }>(profile: T) {
-  return { ...profile, realtimeModel: resolveSelectedVoiceModel(profile.realtimeModel, env.VOICE_PRIMARY_MODEL) };
+function mapProfileForResponse<T extends { realtimeModel: string; voice: string }>(profile: T) {
+  const realtimeModel = resolveSelectedVoiceModel(profile.realtimeModel, env.VOICE_PRIMARY_MODEL);
+  return { ...profile, realtimeModel, voice: resolveCompatibleVoice(realtimeModel, profile.voice) };
 }
 
 function buildPromptEditorRequest(payload: z.infer<typeof applyPromptEditSchema>) {
@@ -273,7 +275,11 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
     }
   });
   const effectiveModel = resolveSelectedVoiceModel(payload.realtimeModel ?? existingAudio?.realtimeModel, env.VOICE_PRIMARY_MODEL);
-  const effectiveVoice = payload.voice ?? existingAudio?.voice ?? "alloy";
+  if (payload.voice && !isVoiceSupported(effectiveModel, payload.voice)) {
+    res.status(400).json({ message: "Этот голос доступен только для GPT-Live-1.1. Выберите другой голос или модель GPT-Live-1.1." });
+    return;
+  }
+  const effectiveVoice = payload.voice ?? resolveCompatibleVoice(effectiveModel, existingAudio?.voice ?? "alloy");
   const effectiveCacheKey = createGreetingAudioCacheKey(payload.greetingText, effectiveVoice);
   let generatedGreetingAudio: Awaited<ReturnType<typeof generateGreetingAudioPcm24>> | null = null;
 
@@ -304,6 +310,10 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
         include: { greetingAudioCache: { select: { cacheKey: true } } }
       });
       const realtimeModel = resolveSelectedVoiceModel(payload.realtimeModel ?? existing?.realtimeModel, env.VOICE_PRIMARY_MODEL);
+      const voice = payload.voice ?? resolveCompatibleVoice(realtimeModel, existing?.voice ?? "alloy");
+      if (voice !== effectiveVoice || !isVoiceSupported(realtimeModel, voice)) {
+        return null;
+      }
       if (realtimeModel !== "gpt-live-1.1" && !generatedGreetingAudio && existing?.greetingAudioCache?.cacheKey !== effectiveCacheKey) {
         return null;
       }
@@ -322,7 +332,7 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
             forwardingPhone: user.phone,
             ...forwardingRules,
             realtimeModel,
-            voice: effectiveVoice,
+            voice,
             maxDialogSeconds: payload.maxDialogSeconds
           },
           include: includeProfileRelations()
@@ -351,7 +361,7 @@ profilesRouter.put("/:mode", requireAuth, async (req, res) => {
           forwardingPhone: user.phone,
           ...forwardingRules,
           realtimeModel,
-          voice: effectiveVoice,
+          voice,
           maxDialogSeconds: payload.maxDialogSeconds
         },
         include: includeProfileRelations()

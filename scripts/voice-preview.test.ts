@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { voicePreviewUrl } from "../apps/web/src/lib/voice-preview";
+import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceForModel, voiceOptionsForModel } from "../apps/web/src/lib/voice-catalog";
+import type { RealtimeModel } from "../apps/web/src/types";
 
 const page = ts.createSourceFile("DashboardPage.tsx", readFileSync(new URL("../apps/web/src/pages/DashboardPage.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
@@ -23,14 +25,22 @@ function evaluate(expression: string, bindings: Record<string, unknown> = {}) {
   return new Function(...Object.keys(bindings), javascript)(...Object.values(bindings));
 }
 
-test("all ten Live previews use the Live directory while mini and rollback retain existing samples", () => {
-  const voices = ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"] as const;
-  for (const voice of voices) {
-    assert.equal(voicePreviewUrl("gpt-live-1.1", voice), `/voice-previews/live-1.1/${voice}.mp3`);
+test("all 38 Live previews use the Live directory while mini and rollback keep the ten compatible voices", () => {
+  const voiceIds = (model: RealtimeModel) => voiceOptionsForModel(model).map((voice) => voice.id);
+  const commonIds = ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"];
+  assert.deepEqual(commonVoiceOptions.map((voice) => voice.id), commonIds);
+  assert.equal(liveOnlyVoiceOptions.length, 28);
+  assert.equal(new Set(voiceIds("gpt-live-1.1")).size, 38);
+  assert.deepEqual(voiceIds("gpt-realtime-mini"), commonIds);
+  assert.deepEqual(voiceIds("gpt-realtime-2"), commonIds);
+
+  for (const voice of voiceOptionsForModel("gpt-live-1.1")) {
+    assert.equal(voicePreviewUrl("gpt-live-1.1", voice.id), `/voice-previews/live-1.1/${voice.id}.mp3?v=2`);
     for (const model of ["gpt-realtime-mini", "gpt-realtime-2"] as const) {
-      assert.equal(voicePreviewUrl(model, voice), `/voice-previews/${voice}.mp3`);
+      assert.equal(voicePreviewUrl(model, voice.id), voice.liveOnly ? null : `/voice-previews/${voice.id}.mp3?v=2`);
     }
   }
+  assert.equal(voicePreviewUrl("gpt-live-1.1", "../unknown"), null);
 });
 
 test("changing the actual model handler stops and invalidates preview playback without changing the voice", () => {
@@ -46,15 +56,41 @@ test("changing the actual model handler stops and invalidates preview playback w
       setPreviewingVoice: (voice: string | null) => { previewingVoice = voice; }
     });
     const changeModel = evaluate(pageExpression("handleModelChange"), {
-      form, stopVoicePreview, setForm: (next: typeof form) => { updated = next; }
+      form, stopVoicePreview, switchVoiceModel, setForm: (next: typeof form) => { updated = next; }
     });
     changeModel(after);
-    assert.deepEqual(updated, { ...form, realtimeModel: after });
+    assert.equal(updated.realtimeModel, after);
+    assert.equal(updated.voice, form.voice);
+    assert.equal(updated.prompt, form.prompt);
     assert.equal(pauses, before === after ? 0 : 1);
     assert.equal(voicePreviewRequestIdRef.current, before === after ? 7 : 8);
     assert.equal(previewingVoice, before === after ? "cedar" : null);
     if (before !== after) assert.equal(voicePreviewAudioRef.current, null);
   }
+});
+
+test("switching away from a Live-only voice picks a valid voice and restores the Live draft on return", () => {
+  for (const model of ["gpt-realtime-mini", "gpt-realtime-2"] as const) {
+    const live = { realtimeModel: "gpt-live-1.1" as const, voice: "halo", maxDialogSeconds: 90, greetingText: "Hello." };
+    const other = switchVoiceModel(live, model);
+    assert.equal(other.voice, "marin");
+    assert.equal(other.greetingText, live.greetingText);
+    assert.equal(other.maxDialogSeconds, live.maxDialogSeconds);
+    const back = switchVoiceModel({ ...other, voice: "cedar" }, "gpt-live-1.1");
+    assert.equal(back.voice, "halo");
+    assert.equal(switchVoiceModel(back, model).voice, "cedar");
+  }
+});
+
+test("the voice handler refuses a Live-only selection in Mini", () => {
+  let changed = false;
+  const changeVoice = evaluate(pageExpression("handleVoiceChange"), {
+    form: { realtimeModel: "gpt-realtime-mini", voice: "marin" }, supportsVoice,
+    stopVoicePreview: () => { throw new Error("No playback should be stopped"); },
+    setForm: () => { changed = true; }
+  });
+  changeVoice("halo");
+  assert.equal(changed, false);
 });
 
 test("the preview handler requests the sample for the effective form model", async () => {
@@ -71,8 +107,10 @@ test("the preview handler requests the sample for the effective form model", asy
         async play() {}
       }
     });
-    await preview({ value: "marin" });
+    await preview({ id: "marin" });
     assert.deepEqual(requested, [voicePreviewUrl(model, "marin")]);
+    await preview({ id: "halo" });
+    assert.deepEqual(requested, [voicePreviewUrl(model, "marin"), ...(model === "gpt-live-1.1" ? [voicePreviewUrl(model, "halo")] : [])]);
   }
 });
 
@@ -87,7 +125,7 @@ test("the picker and rate table expose exactly mini plus the configured primary 
 
 test("empty forms and unsaved comparison use Live by default and respect configuration rollback", () => {
   const defaultForm = evaluate(pageExpression("defaultForm"), { MODE_LABEL: { inbound: "Inbound", outbound: "Outbound" } });
-  const formFromProfile = evaluate(pageExpression("formFromProfile"), { defaultForm });
+  const formFromProfile = evaluate(pageExpression("formFromProfile"), { defaultForm, voiceForModel });
   const comparableProfileForm = evaluate(pageExpression("comparableProfileForm"));
   const hasSavedScenarioChanges = evaluate(pageExpression("hasSavedScenarioChanges"), { formFromProfile, comparableProfileForm });
   assert.equal(defaultForm("inbound").realtimeModel, "gpt-live-1.1");
@@ -100,4 +138,24 @@ test("empty forms and unsaved comparison use Live by default and respect configu
       assert.equal(hasSavedScenarioChanges(form, null, mode, primary), false);
     }
   }
+});
+
+test("a stale save response does not replace a newer model or voice draft", async () => {
+  const form = { realtimeModel: "gpt-live-1.1", voice: "halo" };
+  const nextForm = switchVoiceModel(form as { realtimeModel: RealtimeModel; voice: string }, "gpt-realtime-mini");
+  let current: unknown = form;
+  let resolveSave: (result: unknown) => void = () => { throw new Error("Save has not started"); };
+  const saveProfile = () => new Promise((resolve) => { resolveSave = resolve; });
+  const save = evaluate(pageExpression("handleSaveProfile"), {
+    form, supportsVoice, saveProfile, saving: false, token: "test", activeMode: "inbound", primaryRealtimeModel: "gpt-live-1.1",
+    setForm: (update: (value: unknown) => unknown) => { current = update(current); },
+    formFromProfile: () => { throw new Error("A stale response must not replace the draft"); },
+    setError: (error: unknown) => { assert.equal(error, null); },
+    setNotice: () => {}, setProfiles: () => {}, setPrimaryRealtimeModel: () => {}, setSaving: () => {}
+  });
+  const pending = save({ preventDefault() {} });
+  current = nextForm;
+  resolveSave({ profile: form });
+  await pending;
+  assert.equal(current, nextForm);
 });

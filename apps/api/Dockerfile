@@ -11,6 +11,7 @@ COPY apps/web/package.json ./apps/web/package.json
 RUN npm ci --workspace @ai-secretary/api --include-workspace-root
 
 COPY apps/api ./apps/api
+COPY packages/voice-catalog.json ./packages/voice-catalog.json
 
 RUN npm run db:generate --workspace @ai-secretary/api
 RUN npm run build --workspace @ai-secretary/api
@@ -32,6 +33,7 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma/client ./node_modules/@prisma/client
 COPY --from=builder /app/apps/api/dist ./apps/api/dist
+COPY --from=builder /app/packages/voice-catalog.json ./packages/voice-catalog.json
 COPY --from=builder /app/apps/api/prisma ./apps/api/prisma
 COPY --from=builder /app/apps/api/prisma.config.ts ./apps/api/prisma.config.ts
 

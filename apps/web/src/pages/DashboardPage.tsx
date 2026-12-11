@@ -4,6 +4,8 @@ import { Link } from "react-router-dom";
 import { SCENARIO_TEMPLATES } from "../lib/scenario-templates";
 import type { ScenarioTemplateId } from "../lib/scenario-template-types";
 import { voicePreviewUrl } from "../lib/voice-preview";
+import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceForModel, voiceOptionsForModel } from "../lib/voice-catalog";
+import type { VoiceDrafts, VoiceOption } from "../lib/voice-catalog";
 import {
   applyPromptCommand,
   changePassword,
@@ -70,6 +72,7 @@ type ProfileForm = {
   forwardingOnStalemate: boolean;
   realtimeModel: RealtimeModel;
   voice: RealtimeVoice;
+  voiceDrafts?: VoiceDrafts;
   maxDialogSeconds: number;
 };
 
@@ -80,14 +83,6 @@ type RealtimeModelOption = {
   inboundRateRubPerMinute: number;
   outboundRateRubPerMinute: number;
   description: string;
-};
-
-type VoiceOption = {
-  value: RealtimeVoice;
-  title: string;
-  description: string;
-  previewRate: number;
-  previewPitch: number;
 };
 
 function readGoogleOAuthResult() {
@@ -157,79 +152,6 @@ const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
     inboundRateRubPerMinute: 10,
     outboundRateRubPerMinute: 12,
     description: "Основная модель по умолчанию для живых и естественных диалогов."
-  }
-];
-
-const VOICE_OPTIONS: VoiceOption[] = [
-  {
-    value: "alloy",
-    title: "Alloy",
-    description: "Нейтральный и ровный",
-    previewRate: 1,
-    previewPitch: 1
-  },
-  {
-    value: "ash",
-    title: "Ash",
-    description: "Сдержанный и уверенный",
-    previewRate: 0.96,
-    previewPitch: 0.92
-  },
-  {
-    value: "ballad",
-    title: "Ballad",
-    description: "Мягкий и плавный",
-    previewRate: 0.92,
-    previewPitch: 1.04
-  },
-  {
-    value: "coral",
-    title: "Coral",
-    description: "Теплый и дружелюбный",
-    previewRate: 1.02,
-    previewPitch: 1.08
-  },
-  {
-    value: "echo",
-    title: "Echo",
-    description: "Четкий и деловой",
-    previewRate: 1.04,
-    previewPitch: 0.96
-  },
-  {
-    value: "sage",
-    title: "Sage",
-    description: "Спокойный и взрослый",
-    previewRate: 0.94,
-    previewPitch: 0.9
-  },
-  {
-    value: "shimmer",
-    title: "Shimmer",
-    description: "Легкий и приветливый",
-    previewRate: 1.06,
-    previewPitch: 1.12
-  },
-  {
-    value: "verse",
-    title: "Verse",
-    description: "Выразительный и живой",
-    previewRate: 1.02,
-    previewPitch: 1.02
-  },
-  {
-    value: "marin",
-    title: "Marin",
-    description: "Спокойный сервисный тон",
-    previewRate: 0.98,
-    previewPitch: 0.98
-  },
-  {
-    value: "cedar",
-    title: "Cedar",
-    description: "Низкий и уверенный",
-    previewRate: 0.9,
-    previewPitch: 0.86
   }
 ];
 
@@ -418,6 +340,7 @@ function formFromProfile(profile: AssistantProfile | null, mode: UiMode, primary
     return defaultForm(mode, primaryModel);
   }
 
+  const realtimeModel = profile.realtimeModel ?? primaryModel;
   return {
     title: profile.title,
     businessName: profile.businessName ?? "",
@@ -427,8 +350,8 @@ function formFromProfile(profile: AssistantProfile | null, mode: UiMode, primary
     forwardingEnabled: profile.forwardingEnabled ?? true,
     forwardingOnComplete: profile.forwardingOnComplete ?? profile.forwardingEnabled ?? true,
     forwardingOnStalemate: profile.forwardingOnStalemate ?? profile.forwardingEnabled ?? true,
-    realtimeModel: profile.realtimeModel ?? primaryModel,
-    voice: profile.voice ?? "alloy",
+    realtimeModel,
+    voice: voiceForModel(realtimeModel, profile.voice ?? "alloy"),
     maxDialogSeconds: profile.maxDialogSeconds
   };
 }
@@ -792,7 +715,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   const realtimeModelOptions = REALTIME_MODEL_OPTIONS.filter((option) => option.value === "gpt-realtime-mini" || option.value === primaryRealtimeModel);
   const activeLogsPagination = logsPaginationByMode[activeMode];
   const reservedNumber = billing?.reservedNumber?.number ?? null;
-  const selectedVoice = VOICE_OPTIONS.find((option) => option.value === form.voice) ?? VOICE_OPTIONS[0];
+  const selectedVoice = voiceOptionsForModel(form.realtimeModel).find((option) => option.id === form.voice) ?? commonVoiceOptions[0];
   const numberRentalPrice = billing?.numberRentalPriceRub ?? 299;
   const numberRentExpiresDate = formatDate(billing?.numberRentExpiresAt);
   const numberRentDaysLeft = formatDaysLeft(billing?.numberRentDaysLeft);
@@ -960,6 +883,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
 
   async function handleSaveProfile(event: FormEvent) {
     event.preventDefault();
+    if (saving || !supportsVoice(form.realtimeModel, form.voice)) return;
     setError(null);
     setNotice(null);
     setSaving(true);
@@ -981,8 +905,10 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
       setProfiles((prev) => ({ ...prev, [activeMode]: response.profile }));
       const primaryModel = response.primaryRealtimeModel ?? primaryRealtimeModel;
       setPrimaryRealtimeModel(primaryModel);
-      if (response.profile.realtimeModel !== form.realtimeModel) stopVoicePreview();
-      setForm(formFromProfile(response.profile, activeMode, primaryModel));
+      if (response.profile.realtimeModel !== form.realtimeModel || response.profile.voice !== form.voice) stopVoicePreview();
+      setForm((current) => current === form
+        ? { ...formFromProfile(response.profile, activeMode, primaryModel), voiceDrafts: form.voiceDrafts }
+        : current);
       setNotice("Сценарий сохранен");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Не удалось сохранить сценарий");
@@ -1045,32 +971,33 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   }
 
   function handleVoiceChange(nextVoice: RealtimeVoice) {
-    if (nextVoice !== form.voice) {
-      stopVoicePreview();
-    }
-
+    if (nextVoice === form.voice || !supportsVoice(form.realtimeModel, nextVoice)) return;
+    stopVoicePreview();
     setForm({ ...form, voice: nextVoice });
   }
 
   function handleModelChange(nextModel: RealtimeModel) {
-    if (nextModel !== form.realtimeModel) stopVoicePreview();
-    setForm({ ...form, realtimeModel: nextModel });
+    if (nextModel === form.realtimeModel) return;
+    stopVoicePreview();
+    setForm(switchVoiceModel(form, nextModel));
   }
 
   async function handleVoicePreview(option: VoiceOption) {
-    if (previewingVoice === option.value) {
+    const url = voicePreviewUrl(form.realtimeModel, option.id);
+    if (!url) return;
+    if (previewingVoice === option.id) {
       stopVoicePreview();
       return;
     }
 
     stopVoicePreview(false);
     const requestId = voicePreviewRequestIdRef.current;
-    setPreviewingVoice(option.value);
+    setPreviewingVoice(option.id);
     setError(null);
     setNotice(null);
 
     try {
-      const audio = new Audio(voicePreviewUrl(form.realtimeModel, option.value));
+      const audio = new Audio(url);
       audio.preload = "auto";
       voicePreviewAudioRef.current = audio;
 
@@ -1563,29 +1490,39 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                       Выбор голоса
                       <select
                         value={form.voice}
-                        onChange={(event) => handleVoiceChange(event.target.value as RealtimeVoice)}
+                        onChange={(event) => handleVoiceChange(event.target.value)}
                       >
-                        {VOICE_OPTIONS.map((option) => (
-                          <option value={option.value} key={option.value}>
-                            {option.title} — {option.description}
+                        {commonVoiceOptions.map((option) => (
+                          <option value={option.id} key={option.id}>
+                            {option.label} — {option.description}
                           </option>
                         ))}
+                        {form.realtimeModel === "gpt-live-1.1" && (
+                          <optgroup label="Дополнительные голоса Live">
+                            {liveOnlyVoiceOptions.map((option) => (
+                              <option value={option.id} key={option.id}>
+                                {option.label} — {option.description}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </label>
                     <button className="outline-btn play-btn" type="button" onClick={() => handleVoicePreview(selectedVoice)}>
-                      <span aria-hidden="true">{previewingVoice === selectedVoice.value ? "■" : "▶"}</span>
-                      {previewingVoice === selectedVoice.value ? "Стоп" : "Прослушать"}
+                      <span aria-hidden="true">{previewingVoice === selectedVoice.id ? "■" : "▶"}</span>
+                      {previewingVoice === selectedVoice.id ? "Стоп" : "Прослушать"}
                     </button>
                   </div>
                   <div className="voice-chip-list" aria-label="Быстрый выбор голоса">
-                    {VOICE_OPTIONS.map((option) => (
+                    {commonVoiceOptions.map((option) => (
                       <button
-                        className={form.voice === option.value ? "voice-chip active" : "voice-chip"}
+                        className={form.voice === option.id ? "voice-chip active" : "voice-chip"}
                         type="button"
-                        key={option.value}
-                        onClick={() => handleVoiceChange(option.value)}
+                        key={option.id}
+                        aria-pressed={form.voice === option.id}
+                        onClick={() => handleVoiceChange(option.id)}
                       >
-                        {option.title}
+                        {option.label}
                       </button>
                     ))}
                   </div>

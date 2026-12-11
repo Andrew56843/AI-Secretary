@@ -12,6 +12,7 @@ COPY apps/api/package.json ./apps/api/package.json
 RUN npm ci --workspace @ai-secretary/web --include-workspace-root
 
 COPY apps/web ./apps/web
+COPY packages/voice-catalog.json ./packages/voice-catalog.json
 
 RUN npm run build --workspace @ai-secretary/web
 
