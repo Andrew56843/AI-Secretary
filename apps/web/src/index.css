@@ -1737,6 +1737,16 @@ label {
   background: #f7faf7;
 }
 
+.voice-chip.recommended:not(.active) {
+  border-color: #7ea4d8;
+  background: #e7f0ff;
+  color: #163866;
+}
+
+.voice-chip.recommended:not(.active):hover {
+  background: #dbeaff;
+}
+
 .voice-chip.active {
   border-color: var(--brand);
   background: #e9f7f1;

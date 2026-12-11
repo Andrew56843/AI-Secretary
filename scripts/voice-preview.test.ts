@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { voicePreviewUrl } from "../apps/web/src/lib/voice-preview";
-import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceDescription, voiceForModel, voiceOptionsForModel } from "../apps/web/src/lib/voice-catalog";
+import { commonVoiceOptions, isRecommendedRussianVoice, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceDescription, voiceForModel, voiceOptionsForModel } from "../apps/web/src/lib/voice-catalog";
+import russianVoiceRecommendations from "../apps/web/src/lib/russian-voice-recommendations.json";
 import type { RealtimeModel } from "../apps/web/src/types";
 
 const page = ts.createSourceFile("DashboardPage.tsx", readFileSync(new URL("../apps/web/src/pages/DashboardPage.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -49,6 +50,15 @@ test("the Russian voice picker describes the timbre, not the source language, of
     assert.notEqual(voiceDescription(voice), voice.description);
   }
   for (const voice of commonVoiceOptions) assert.equal(voiceDescription(voice), voice.description);
+});
+
+test("only audited additional Live voices are recommended for the Russian sample", () => {
+  const marked = liveOnlyVoiceOptions.filter(isRecommendedRussianVoice).map((voice) => voice.id).sort();
+  assert.deepEqual(marked, [...russianVoiceRecommendations.voices].sort());
+  assert.ok(marked.length > 0 && marked.length < liveOnlyVoiceOptions.length);
+  for (const model of ["gpt-realtime-mini", "gpt-realtime-2"] as const) {
+    assert.equal(voiceOptionsForModel(model).some(isRecommendedRussianVoice), false);
+  }
 });
 
 test("changing the actual model handler stops and invalidates preview playback without changing the voice", () => {

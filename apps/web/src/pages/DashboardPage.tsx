@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { SCENARIO_TEMPLATES } from "../lib/scenario-templates";
 import type { ScenarioTemplateId } from "../lib/scenario-template-types";
 import { voicePreviewUrl } from "../lib/voice-preview";
-import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceDescription, voiceForModel, voiceOptionsForModel } from "../lib/voice-catalog";
+import { commonVoiceOptions, isRecommendedRussianVoice, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceDescription, voiceForModel, voiceOptionsForModel } from "../lib/voice-catalog";
 import type { VoiceDrafts, VoiceOption } from "../lib/voice-catalog";
 import {
   applyPromptCommand,
@@ -127,6 +127,7 @@ const BILLING_HISTORY_PAGE_SIZE = 5;
 const CALL_LOGS_PAGE_SIZE = 4;
 const SBP_PHONE = "+79054176285";
 const SBP_PHONE_DISPLAY = "+7 905 417 62 85";
+const RUSSIAN_VOICE_SAMPLE_DESCRIPTION = "Хорошее произношение в русском образце";
 
 const REALTIME_MODEL_OPTIONS: RealtimeModelOption[] = [
   {
@@ -1515,18 +1516,27 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                     </button>
                   </div>
                   <div className={form.realtimeModel === "gpt-live-1.1" ? "voice-chip-list expanded" : "voice-chip-list"} role="group" aria-label="Быстрый выбор голоса">
-                    {voiceOptions.map((option) => (
-                      <button
-                        className={form.voice === option.id ? "voice-chip active" : "voice-chip"}
-                        type="button"
-                        key={option.id}
-                        aria-pressed={form.voice === option.id}
-                        onClick={() => handleVoiceChange(option.id)}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
+                    {voiceOptions.map((option) => {
+                      const active = form.voice === option.id;
+                      const recommended = isRecommendedRussianVoice(option);
+                      return (
+                        <button
+                          className={`voice-chip${active ? " active" : ""}${recommended ? " recommended" : ""}`}
+                          type="button"
+                          key={option.id}
+                          aria-pressed={active}
+                          aria-describedby={recommended ? "russian-voice-sample-description" : undefined}
+                          title={recommended ? RUSSIAN_VOICE_SAMPLE_DESCRIPTION : undefined}
+                          onClick={() => handleVoiceChange(option.id)}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
                   </div>
+                  {form.realtimeModel === "gpt-live-1.1" && (
+                    <span className="sr-only" id="russian-voice-sample-description">{RUSSIAN_VOICE_SAMPLE_DESCRIPTION}</span>
+                  )}
                 </section>
               </section>
 
