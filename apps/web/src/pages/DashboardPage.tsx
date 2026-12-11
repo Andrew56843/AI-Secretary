@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { SCENARIO_TEMPLATES } from "../lib/scenario-templates";
 import type { ScenarioTemplateId } from "../lib/scenario-template-types";
 import { voicePreviewUrl } from "../lib/voice-preview";
-import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceForModel, voiceOptionsForModel } from "../lib/voice-catalog";
+import { commonVoiceOptions, liveOnlyVoiceOptions, supportsVoice, switchVoiceModel, voiceDescription, voiceForModel, voiceOptionsForModel } from "../lib/voice-catalog";
 import type { VoiceDrafts, VoiceOption } from "../lib/voice-catalog";
 import {
   applyPromptCommand,
@@ -612,6 +612,16 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   const voicePreviewRequestIdRef = useRef(0);
   const telegramPollGenerationRef = useRef(0);
 
+  function stopVoicePreview(updateState = true) {
+    voicePreviewRequestIdRef.current += 1;
+    voicePreviewAudioRef.current?.pause();
+    voicePreviewAudioRef.current = null;
+
+    if (updateState) {
+      setPreviewingVoice(null);
+    }
+  }
+
   useEffect(() => {
     const url = new URL(window.location.href);
 
@@ -715,7 +725,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
   const realtimeModelOptions = REALTIME_MODEL_OPTIONS.filter((option) => option.value === "gpt-realtime-mini" || option.value === primaryRealtimeModel);
   const activeLogsPagination = logsPaginationByMode[activeMode];
   const reservedNumber = billing?.reservedNumber?.number ?? null;
-  const selectedVoice = voiceOptionsForModel(form.realtimeModel).find((option) => option.id === form.voice) ?? commonVoiceOptions[0];
+  const voiceOptions = voiceOptionsForModel(form.realtimeModel);
+  const selectedVoice = voiceOptions.find((option) => option.id === form.voice) ?? commonVoiceOptions[0];
   const numberRentalPrice = billing?.numberRentalPriceRub ?? 299;
   const numberRentExpiresDate = formatDate(billing?.numberRentExpiresAt);
   const numberRentDaysLeft = formatDaysLeft(billing?.numberRentDaysLeft);
@@ -957,16 +968,6 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
       setError(null);
     } catch {
       setError("Не удалось скопировать номер автоматически");
-    }
-  }
-
-  function stopVoicePreview(updateState = true) {
-    voicePreviewRequestIdRef.current += 1;
-    voicePreviewAudioRef.current?.pause();
-    voicePreviewAudioRef.current = null;
-
-    if (updateState) {
-      setPreviewingVoice(null);
     }
   }
 
@@ -1483,7 +1484,7 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                 <section className="voice-picker" aria-label="Голос AI секретаря">
                   <div className="model-picker-header">
                     <strong>Голос AI секретаря</strong>
-                    <span>{selectedVoice.description}</span>
+                    <span>{voiceDescription(selectedVoice)}</span>
                   </div>
                   <div className="voice-control">
                     <label>
@@ -1494,14 +1495,14 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                       >
                         {commonVoiceOptions.map((option) => (
                           <option value={option.id} key={option.id}>
-                            {option.label} — {option.description}
+                            {option.label} — {voiceDescription(option)}
                           </option>
                         ))}
                         {form.realtimeModel === "gpt-live-1.1" && (
                           <optgroup label="Дополнительные голоса Live">
                             {liveOnlyVoiceOptions.map((option) => (
                               <option value={option.id} key={option.id}>
-                                {option.label} — {option.description}
+                                {option.label} — {voiceDescription(option)}
                               </option>
                             ))}
                           </optgroup>
@@ -1513,8 +1514,8 @@ export function DashboardPage({ token, user, onAuthorized, onLogout }: Dashboard
                       {previewingVoice === selectedVoice.id ? "Стоп" : "Прослушать"}
                     </button>
                   </div>
-                  <div className="voice-chip-list" aria-label="Быстрый выбор голоса">
-                    {commonVoiceOptions.map((option) => (
+                  <div className={form.realtimeModel === "gpt-live-1.1" ? "voice-chip-list expanded" : "voice-chip-list"} role="group" aria-label="Быстрый выбор голоса">
+                    {voiceOptions.map((option) => (
                       <button
                         className={form.voice === option.id ? "voice-chip active" : "voice-chip"}
                         type="button"

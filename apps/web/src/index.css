@@ -1722,6 +1722,16 @@ label {
   -webkit-user-select: none;
 }
 
+.voice-chip-list.expanded {
+  gap: 0.25rem;
+}
+
+.voice-chip-list.expanded .voice-chip {
+  padding-inline: 0.25rem;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
 .voice-chip:hover {
   border-color: #aab8ae;
   background: #f7faf7;

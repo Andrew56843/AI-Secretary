@@ -12,6 +12,13 @@ export function voiceOptionsForModel(model: RealtimeModel) {
   return model === "gpt-live-1.1" ? catalog.voices : commonVoiceOptions;
 }
 
+export function voiceDescription(voice: VoiceOption) {
+  if (!voice.liveOnly) return voice.description;
+  if (voice.presentation === "masculine") return "Мужской тембр";
+  if (voice.presentation === "feminine") return "Женский тембр";
+  return "Нейтральный тембр";
+}
+
 export function supportsVoice(model: RealtimeModel, voice: RealtimeVoice) {
   return voiceOptionsForModel(model).some((option) => option.id === voice);
 }
