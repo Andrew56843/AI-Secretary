@@ -170,7 +170,7 @@ function createLiveVoiceSession(options = {}) {
           type: 'input_text',
           text: alreadyPlayed
             ? `The application already played this greeting to the caller: ${JSON.stringify(greeting)}. Do not repeat it. Listen to the caller now.`
-            : `Greet the caller now in Russian. Read exactly, without an introduction or explanation: <say>${greeting}</say> Then pause and listen.`,
+            : `Сразу произнеси по-русски только следующую фразу дословно, без вводных слов и пояснений. Затем жди ответа.\n${greeting}`,
         }],
       }];
     }

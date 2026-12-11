@@ -19,8 +19,10 @@ const {
   formatDiarizedTranscript,
   indexRawTranscript,
   isLikelyAssistantEcho,
+  reconcileCallerNames,
   sanitizeRealtimeTranscript,
   spokenTextSimilarity,
+  stripSpeechMarkup,
 } = require('./voice-transcript');
 const {
   buildOutboundCallFile,
@@ -37,6 +39,7 @@ const { getDueFrameCount, getNextTickDelayMs } = require('./audio-playout');
 const { createLiveVoiceSession } = require('./live-voice');
 const { createLiveCallState } = require('./live-call-state');
 const { createLiveTranscript } = require('./live-transcript');
+const { createLiveNameCheck } = require('./live-caller-name');
 const { canForwardCall } = require('./voice-forwarding');
 const { createVoiceLeveler } = require('./voice-level');
 const { voices: voiceCatalog } = require('./packages/voice-catalog.json');
@@ -357,7 +360,7 @@ function multipartField(boundary, name, value) {
   );
 }
 
-function openAiTranscribeWav(filePath, timeoutMs = 90_000, transcriptionPrompt = '') {
+function openAiTranscribeWav(source, timeoutMs = 90_000, transcriptionPrompt = '') {
   return new Promise((resolve, reject) => {
     if (!CONFIG.openAiApiKey) {
       reject(new Error('OPENAI_API_KEY is empty'));
@@ -370,14 +373,16 @@ function openAiTranscribeWav(filePath, timeoutMs = 90_000, transcriptionPrompt =
 
     let audio;
     try {
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile() || stat.size <= 44) {
+      const inMemory = Buffer.isBuffer(source);
+      const stat = inMemory ? null : fs.statSync(source);
+      const size = inMemory ? source.length : stat.size;
+      if ((!inMemory && !stat.isFile()) || size <= 44) {
         throw new Error('caller WAV is empty');
       }
-      if (stat.size > CONFIG.postCallAudioMaxBytes) {
-        throw new Error(`caller WAV is too large: ${stat.size} bytes`);
+      if (size > CONFIG.postCallAudioMaxBytes) {
+        throw new Error('caller WAV exceeds transcription limit');
       }
-      audio = fs.readFileSync(filePath);
+      audio = inMemory ? source : fs.readFileSync(source);
     } catch (err) {
       reject(err);
       return;
@@ -408,6 +413,7 @@ function openAiTranscribeWav(filePath, timeoutMs = 90_000, transcriptionPrompt =
           path: '/v1/audio/transcriptions',
           method: 'POST',
           agent: proxyAgent,
+          signal: AbortSignal.timeout(timeoutMs),
           timeout: timeoutMs,
           headers: {
             Authorization: `Bearer ${CONFIG.openAiApiKey}`,
@@ -899,7 +905,7 @@ function splitBuffer(buf, size) {
 
 // ---------- WAV helpers ----------
 
-function writeWavHeader(fd, dataBytes, sampleRate = 8000, channels = 1, bitsPerSample = 16) {
+function makeWavHeader(dataBytes, sampleRate = 8000, channels = 1, bitsPerSample = 16) {
   const byteRate = sampleRate * channels * bitsPerSample / 8;
   const blockAlign = channels * bitsPerSample / 8;
   const header = Buffer.alloc(44);
@@ -919,8 +925,25 @@ function writeWavHeader(fd, dataBytes, sampleRate = 8000, channels = 1, bitsPerS
 
   header.write('data', 36);
   header.writeUInt32LE(dataBytes, 40);
+  return header;
+}
 
+function writeWavHeader(fd, dataBytes, sampleRate, channels, bitsPerSample) {
+  const header = makeWavHeader(dataBytes, sampleRate, channels, bitsPerSample);
   fs.writeSync(fd, header, 0, header.length, 0);
+}
+
+// Native captions start at session.ready and can lag the input. Read only the
+// relevant caller audio, never the secretary's guess or an unfinished WAV header.
+function readNameAudio(wav, originBytes, { startMs, endMs }) {
+  if (wav?.fd == null || !Number.isFinite(originBytes)) return null;
+  const bytesPerMs = wav.sampleRate * 2 / 1000;
+  const end = Math.min(wav.bytes, originBytes + Math.ceil(endMs + 800) * bytesPerMs);
+  const start = Math.max(0, end - 12000 * bytesPerMs, originBytes + Math.floor(startMs - 3000) * bytesPerMs);
+  if (end - start < 300 * bytesPerMs) return null;
+  const pcm = Buffer.alloc(end - start);
+  if (fs.readSync(wav.fd, pcm, 0, pcm.length, 44 + start) !== pcm.length) return null;
+  return Buffer.concat([makeWavHeader(pcm.length, wav.sampleRate), pcm]);
 }
 
 function patchWavHeader(fd, dataBytes, sampleRate = 8000, channels = 1) {
@@ -1072,6 +1095,8 @@ const POST_CALL_LOG_SYSTEM_PROMPT = `
 - Верни каждую реальную реплику клиента ровно один раз и в хронологическом порядке.
 - Для ролей и места реплик в разговоре используй диаризацию общего аудио. Короткие фрагменты во время одновременной речи могут быть разделены неточно, поэтому сверяй их с чистой дорожкой клиента и точными строками Assi.
 - Для точных слов клиента используй чистую дорожку клиента как основной источник, а диаризацию и realtime-строки User как взаимную проверку. Сохраняй смысл, числа, даты, время, имена и отрицания буквально.
+- Если клиент несколько раз называет или исправляет имя, сохрани каждое исправление по чистой дорожке. Не копируй ошибочный вариант из ответа секретаря в слова клиента.
+- Если диаризации нет, сохраняй порядок относительно реплик A по индексированному логу. Не ставь ответ клиента раньше приветствия или вопроса, на который он ответил.
 - Если в чистой дорожке есть реальная реплика клиента, которой нет в realtime-логе, обязательно верни её, определив место по диаризации и контексту.
 - Никогда не удаляй намерение клиента создать, перенести или отменить запись. При расхождении формулировки используй чистую дорожку клиента.
 - В телефонном канале речь AI иногда возвращается эхом и ошибочно попадает в строку User.
@@ -1171,6 +1196,8 @@ async function buildProcessedCallLog(rawLog, callInfo = {}) {
     logErr('[POSTCALL]', `audio diarization failed: ${String(diarizationResult.reason?.message || diarizationResult.reason)}`);
   }
 
+  rawLog = reconcileCallerNames(rawLog, callerAudioTranscript);
+  callInfo.onReconciled?.(rawLog);
   const basePrompt = buildPostCallLogUserPrompt(rawLog, callInfo, callerAudioTranscript, diarizedTranscript);
   let lastError = null;
 
@@ -1857,6 +1884,8 @@ const SECRETARY_RUNTIME_INSTRUCTIONS = `
 - Задавай только один уточняющий вопрос за раз.
 - Если нужно имя и подтверждение номера, сначала спроси имя. После ответа клиента отдельно уточни номер.
 - Если ты только что попросил имя, а клиент ответил коротким словом, принимай его как имя только если это похоже на имя.
+- В ответе «меня зовут …» не присоединяй к имени часть следующего слова, дату или время. Не придумывай фамилию и не меняй имя из-за склонения. При сверке говори «Имя: …» в именительном падеже.
+- Если клиент повторяет имя после твоей реплики, считай это исправлением. Не повторяй отвергнутый вариант. При расхождении один раз попроси назвать имя по буквам. Подтверждение телефона или времени не подтверждает спорное имя.
 - Не считай именем служебные слова связи и реакции: "алло", "ой", "да", "нет", "ага", "повтори", "не слышу", "связь оборвалась".
 - Если короткий ответ похож на редкое имя, например "Алли", принимай его как имя. Если сомневаешься, уточни: "Как вас записать?"
 - Не начинай длинный ответ со служебных фраз вроде "сейчас уточню", если можно сразу дать полезный ответ.
@@ -2742,7 +2771,7 @@ const audioServer = net.createServer((socket) => {
       transcriptionPrompt: clientCfg.transcriptionPrompt,
     });
     const safeRealtimeLog = sanitized.text;
-    const fallbackText = `${callHeader}\n${safeRealtimeLog}`.trimEnd();
+    let fallbackText = `${callHeader}\n${safeRealtimeLog}`.trimEnd();
     const rawStats = getRawTranscriptStats(safeRealtimeLog);
 
     if (sanitized.suppressed.length > 0) {
@@ -2777,6 +2806,7 @@ const audioServer = net.createServer((socket) => {
       instructions: clientCfg.instructions,
       transcriptionPrompt: clientCfg.transcriptionPrompt,
       nativeLiveTranscript: isLiveCall(),
+      onReconciled: (text) => { fallbackText = (callHeader + '\n' + text).trimEnd(); },
       callerWavPath: sessionDir && summary.recordings.caller
           ? path.join(sessionDir, summary.recordings.caller)
           : null,
@@ -3180,7 +3210,7 @@ const audioServer = net.createServer((socket) => {
     });
   }
 
-  async function executeCalendarToolCall(call) {
+  async function executeCalendarToolCall(call, nameCheck) {
     let output;
     try {
       const args = normalizeCalendarToolArgs(parseToolArguments(call.rawArguments));
@@ -3189,6 +3219,19 @@ const audioServer = net.createServer((socket) => {
       }
       if (!clientCfg.assistantProfileId) {
         throw new Error('assistant profile id is missing');
+      }
+
+      const needsName = nameCheck && ['FIND_SLOTS', 'CREATE'].includes(args.action);
+      const name = needsName ? nameCheck.check(liveTranscript.getTurns()) : null;
+      if (args.action === 'CREATE' && name) {
+        const evidence = await name;
+        if (closed || redirectRequested) return { ok: false, error: 'CALL_ENDED' };
+        if (nameCheck.blocksBooking(evidence, args)) {
+          return {
+            ok: false, result: { status: 'skipped', reason: 'CUSTOMER_NAME_NEEDS_CONFIRMATION' },
+            assistantInstruction: 'Запись не создана. ' + nameCheck.advice(evidence),
+          };
+        }
       }
 
       log('[CAL]', `tool call ${call.callId} ${JSON.stringify(args)}`);
@@ -3202,6 +3245,12 @@ const audioServer = net.createServer((socket) => {
         action: args,
       });
 
+      if (args.action === 'FIND_SLOTS' && name) {
+        const evidence = await name;
+        if (evidence) {
+          output = { ...output, assistantInstruction: [output?.assistantInstruction, nameCheck.advice(evidence)].filter(Boolean).join(' ') };
+        }
+      }
       log('[CAL]', `tool result ${call.callId} ${JSON.stringify(output?.result || output)}`);
     } catch (err) {
       output = buildCalendarToolFailureOutput(String(err?.message || err));
@@ -3311,6 +3360,19 @@ const audioServer = net.createServer((socket) => {
       'A question about the author, AI, or a demonstration is not itself a request to transfer. Never invent a customer request for a human.',
     ].join(' ');
     const tools = isCalendarToolEnabled(clientCfg) ? [buildCalendarToolDefinition()] : [];
+    let inputOriginBytes;
+    const nameCheck = createLiveNameCheck(async (turn) => {
+      if (!CONFIG.postCallLogEnabled || !CONFIG.postCallAudioTranscriptionEnabled || closed || redirectRequested) return '';
+      const clip = readNameAudio(callerWav, inputOriginBytes, turn);
+      if (!clip) return '';
+      return openAiTranscribeWav(clip, 2800, 'Русская телефонная речь. Запиши дословно только слышимые слова клиента, включая имя и его исправления. Не добавляй фамилию.');
+    });
+    tools.push({
+      type: 'function', name: 'callsec_check_caller_name',
+      description: 'Check the caller’s own introduction or name correction against caller-only speech. Not for third-party names. No booking or other side effect.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    });
+    const namePolicy = 'При спорном имени или исправлении клиентом своего имени делегируй проверку через callsec_check_caller_name. До результата не повторяй догадку, не создавай запись. Если имя названо по буквам, используй это написание. Не добавляй имя в title и reason, передавай его через customerName.';
     if (clientCfg.forwardingEnabled === true && meta?.platformProfile?.forwardingEnabled === true) {
       tools.push({
         type: 'function', name: 'callsec_transfer_to_human',
@@ -3327,7 +3389,9 @@ const audioServer = net.createServer((socket) => {
     liveCallState = createLiveCallState({
       isFinalText: isAssistantFinalText,
       onFinish(reason) {
-        if (closed) return;
+        if (closed || redirectRequested || liveFailureHandled) return;
+        summary.liveFinishReason = reason;
+        log('[LIVE]', 'completion: ' + reason);
         if (canForwardCall(clientCfg, 'completion')) {
           clearOutboundAudio('live_completed_transfer');
           redirectCallToMobile('live_completed_transfer');
@@ -3340,7 +3404,7 @@ const audioServer = net.createServer((socket) => {
       liveCallState.flush();
       flushLiveTranscriptLog();
       liveCallState.tick({ playbackUntil: liveAudiblePlaybackUntil, backendPending: livePendingActions > 0 || liveSession?.backendPending === true });
-    }, 1000);
+    }, 250);
     liveStateTimer.unref?.();
     const failLive = (reason) => {
       if (closed || redirectRequested || liveFailureHandled) return;
@@ -3359,16 +3423,18 @@ const audioServer = net.createServer((socket) => {
       startHandshakeTimeout: CONFIG.wsCloseAfterNoSessionMs,
       instructions: [runtimeInstructions,
         transferPolicy,
+        namePolicy,
         'Live conversation policy: Speak Russian. Listen while speaking; stop or shorten speech naturally when interrupted. Do not invent actions or claim that a booking or transfer succeeded without a backend result.',
         'Delegate calendar requests, explicit human-transfer requests, and call completion to the backend. After the caller confirms all questions are resolved, delegate call completion, then say one short goodbye. If the caller corrects anything, continue helping instead.',
       ].join('\n\n'),
       backendInstructions: [runtimeInstructions,
         transferPolicy,
+        namePolicy,
         'You are the task backend, not the speaking voice. Preserve all business rules and confirmation requirements. Use only the provided tools. Return verified facts, outcomes, or one necessary question for the voice assistant. Never treat a request as already completed.',
         'Use callsec_end_call only after explicit caller confirmation that the conversation is finished. After its success instruct the voice assistant to say a brief goodbye. Use callsec_transfer_to_human only under the profile transfer rules or an explicit caller request.',
       ].join('\n\n'),
       tools,
-      greetingText: clientCfg.autoGreeting ? clientCfg.greetingText : '',
+      greetingText: clientCfg.autoGreeting ? stripSpeechMarkup(clientCfg.greetingText || '').trim() : '',
       greetingPlayed: false,
       onReady(session) {
         if (closed) return;
@@ -3377,6 +3443,7 @@ const audioServer = net.createServer((socket) => {
           return false;
         }
         sessionReady = true;
+        inputOriginBytes = callerWav?.bytes;
         summary.confirmedVoice = session.audio?.output?.voice || clientCfg.voice;
         summary.greetingSource = clientCfg.autoGreeting ? 'live' : null;
         log('[LIVE]', `session.started model=gpt-live-1.1 voice=${summary.confirmedVoice}`);
@@ -3398,8 +3465,7 @@ const audioServer = net.createServer((socket) => {
           }
         }
         if (!closed && !redirectRequested) {
-          if (role === 'user' && text.trim()) liveCallState.noteInputSpeech();
-          liveCallState.noteTranscriptDelta(role, text);
+          liveCallState.noteTranscriptDelta(role, text, { startMs, endMs });
         }
       },
       onUsage(usage) {
@@ -3422,8 +3488,12 @@ const audioServer = net.createServer((socket) => {
         if (closed || redirectRequested) return { ok: false, error: 'CALL_ENDED' };
         livePendingActions += 1;
         try {
+          if (call.name === 'callsec_check_caller_name') {
+            const evidence = await nameCheck.check(liveTranscript.getTurns());
+            return { ok: true, assistantInstruction: nameCheck.advice(evidence) };
+          }
           if (call.name === 'callsec_calendar_action') {
-            return await executeCalendarToolCall({ callId: call.callId, rawArguments: call.arguments });
+            return await executeCalendarToolCall({ callId: call.callId, rawArguments: call.arguments }, nameCheck);
           }
           if (call.name === 'callsec_transfer_to_human' && clientCfg.forwardingEnabled === true) {
             let reason;

@@ -7,7 +7,9 @@ const {
   buildCanonicalTranscript,
   findLikelyTranscriptionPromptLeak,
   formatDiarizedTranscript,
+  reconcileCallerNames,
   sanitizeRealtimeTranscript,
+  stripSpeechMarkup,
 } = require('../voice-transcript');
 
 const collectorScenario = 'Здравствуйте, [имя]! Это Коллектор из компании Moibike. Я звоню вам по поводу задолженности за аренду самокатов в размере [сумма] рублей. Срок возврата денег истек вчера, и завтра мы планируем подать исковое заявление в суд. У вас есть 24 часа, чтобы погасить долг. Вы готовы сделать оплату? Если да, я отправлю вам смс с реквизитами для оплаты.';
@@ -156,4 +158,90 @@ test('accepts a complete correction when spoken time is normalized to digits', (
     correction,
     'Меня зовут Андрей. Я сказал девятнадцать ноль ноль, давайте на восемнадцать ноль ноль.'
   ));
+});
+
+test('strips full and truncated speech markup without removing the next sentence', () => {
+  const raw = 'Assi: <say>Здравствуйте!</sayПонял вас.\nUser: Добрый день.';
+  const expected = 'Assi: Здравствуйте! Понял вас.\nUser: Добрый день.';
+  assert.equal(sanitizeRealtimeTranscript(raw).text, expected);
+  assert.equal(stripSpeechMarkup('До <say>пяти</say>.'), 'До пяти.');
+  assert.equal(stripSpeechMarkup('<say>Алло.</say'), 'Алло.');
+  assert.equal(stripSpeechMarkup('&lt;SAY&gt;Алло.&lt;/SAY&gt;'), 'Алло.');
+  assert.equal(stripSpeechMarkup('<say'), '');
+  assert.equal(stripSpeechMarkup('</sa'), '');
+  assert.equal(stripSpeechMarkup('2 < 5, <saying>, не <sayhello>.'), '2 < 5, <saying>, не <sayhello>.');
+  const correction = JSON.stringify({ userTurns: [{ afterAssistantIndex: 1, text: '<say>Добрый день.</say>' }] });
+  assert.equal(buildCanonicalTranscript(raw, correction), expected);
+});
+
+test('repeated caller-only names override erroneous caller captions, never the secretary’s spoken mistakes', () => {
+  const raw = [
+    'Assi: <say>Здравствуйте! На какую услугу хотите записаться?</say',
+    'User: Я хочу записаться на стрижку завтра на 12 часов.',
+    'Assi: Какой вид стрижки?',
+    'User: Мужская стрижка. Меня зовут Андрей Чина, завтра на 12:00.',
+    'Assi: Мужская стрижка для Андрея Чина?',
+    'User: Имя Андрич.',
+    'Assi: Записать имя как «Андрич»?',
+    'User: Андрич.',
+    'Assi: Стрижка для Андрича?',
+    'User: Имя Андрич.',
+    'Assi: Имя записал как «Андрич».'
+  ].join('\n');
+  const evidence = 'Я хочу записаться на стрижку завтра на 12 часов. Упсная стрижка, меня зовут Андрей, на завтра на 12.00. Имя Андрей. Андрей. Имя Андрей.';
+  const correction = JSON.stringify({ userTurns: [
+    { afterAssistantIndex: 0, text: 'Я хочу записаться на стрижку завтра на 12 часов.' },
+    { afterAssistantIndex: 2, text: 'Мужская стрижка. Меня зовут Андрей.' },
+    { afterAssistantIndex: 3, text: 'Имя Андрич.' },
+    { afterAssistantIndex: 4, text: 'Андрич.' },
+    { afterAssistantIndex: 5, text: 'Имя Андрич.' }
+  ] });
+  const result = buildCanonicalTranscript(raw, correction, evidence);
+  assert.equal(result.split('\n')[0], 'Assi: Здравствуйте! На какую услугу хотите записаться?');
+  assert.equal(result.match(/^User: .*Андрей\./gm)?.length, 4);
+  assert.equal(result.match(/^Assi: .*Андрич/gm)?.length, 3);
+  assert.match(result, /Assi: Мужская стрижка для Андрея Чина\?/);
+  assert.match(reconcileCallerNames(raw, evidence), /Меня зовут Андрей, завтра на 12:00\./);
+});
+
+test('a merged caller request with normalized time cannot precede the greeting', () => {
+  const raw = 'Assi: Здравствуйте!\nUser: Я хочу записаться на стрижку, у нас\nUser: завтра на двенадцать часов\nAssi: Какой вид стрижки?';
+  const correction = JSON.stringify({ userTurns: [{ afterAssistantIndex: 0, text: 'Я хочу записаться на стрижку завтра на 12 часов.' }] });
+  assert.match(buildCanonicalTranscript(raw, correction), /^Assi: Здравствуйте!\nUser: Я хочу/);
+});
+
+test('caller corrections can span two adjacent turns and are not tied to a specific name', () => {
+  const evidence = 'Меня зовут Сергей. Имя Сергей. Сергей.';
+  const raw = 'User: Имя\nUser: Сергеич.\nAssi: Понял, Сергеич.\nUser: Завтра в 15:00.';
+  assert.equal(reconcileCallerNames(raw, evidence),
+      'User: Имя\nUser: Сергей.\nAssi: Понял, Сергеич.\nUser: Завтра в 15:00.');
+});
+
+test('a correction cannot drop name repetitions corroborated by both caller sources', () => {
+  const raw = 'User: Меня зовут Андрей.\nAssi: Андрей?\nUser: Имя Андрич.\nAssi: Андрей?\nUser: Андрич.';
+  const evidence = 'Меня зовут Андрей. Имя Андрей. Андрей.';
+  const correction = JSON.stringify({ userTurns: [
+    { afterAssistantIndex: 0, text: 'Меня зовут Андрей.' },
+    { afterAssistantIndex: 1, text: 'Имя Андрей.' }
+  ] });
+  assert.throws(() => buildCanonicalTranscript(raw, correction, evidence), /caller name repetitions/);
+  assert.doesNotThrow(() => buildCanonicalTranscript(raw, correction, evidence + ' Андрей.'));
+  assert.doesNotThrow(() => buildCanonicalTranscript(raw, correction, 'Меня зовут Андрей. Имя Андрей.'));
+});
+
+test('does not guess names from a single mention, mixed evidence or an unrelated answer', () => {
+  const raw = 'User: Меня зовут Андрей Чина.\nUser: Имя Андрич.\nUser: Андрич.';
+  for (const evidence of ['', 'Меня зовут Андрей.', 'Меня зовут Андрей. Андрей. Имя Иван.',
+    'Меня зовут Андрей Чина. Имя Андрей. Фамилия врача Андрич.']) {
+    assert.equal(reconcileCallerNames(raw, evidence), raw);
+  }
+  const other = 'User: Имя Наташа.\nUser: Нет.\nUser: Зовите Андрича.';
+  assert.equal(reconcileCallerNames(other, 'Меня зовут Андрей. Имя Андрей.'), other);
+});
+
+test('an actual user-first greeting or a caller turn recovered from audio stays before the secretary', () => {
+  const correction = JSON.stringify({ userTurns: [{ afterAssistantIndex: 0, text: 'Алло, меня слышно?' }] });
+  const raw = 'User: Алло, меня слышно?\nAssi: Слышу.';
+  assert.equal(buildCanonicalTranscript(raw, correction), raw);
+  assert.equal(buildCanonicalTranscript('Assi: Слышу.\nUser: Да.', correction), raw);
 });

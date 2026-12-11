@@ -21,6 +21,33 @@ test('split words survive arbitrary display polls without trimming raw fragments
   ]);
 });
 
+test('a split greeting tag and its unfinished close cannot swallow the caller turn', () => {
+  const transcript = createLiveTranscript();
+  add(transcript, 'assistant', '<say', 0, 100);
+  assert.equal(transcript.toText(), '');
+  add(transcript, 'assistant', '>Здравствуйте! На какую услугу хотите записаться?', 100, 4_000);
+  add(transcript, 'assistant', '</say', 4_000, 4_050);
+  add(transcript, 'user', 'На стрижку.', 5_000, 6_000);
+  add(transcript, 'assistant', 'Понял', 7_000, 7_200);
+  add(transcript, 'assistant', ' вас.', 7_200, 7_500);
+  assert.deepEqual(transcript.getTurns(), [
+    { role: 'assistant', text: 'Здравствуйте! На какую услугу хотите записаться?', startMs: 0, endMs: 4_050 },
+    { role: 'user', text: 'На стрижку.', startMs: 5_000, endMs: 6_000 },
+    { role: 'assistant', text: 'Понял вас.', startMs: 7_000, endMs: 7_500 },
+  ]);
+  assert.equal(transcript.stats().eventCount, 6);
+});
+
+test('late fragments spanning complete speech tags keep the original words and times', () => {
+  const transcript = createLiveTranscript();
+  add(transcript, 'assistant', 'ay>Здравствуйте.</sa', 100, 700);
+  add(transcript, 'assistant', '<s', 0, 100);
+  add(transcript, 'assistant', 'y', 700, 750);
+  add(transcript, 'assistant', '>', 1_500, 1_550);
+  assert.equal(transcript.toText(), 'Assi: Здравствуйте.');
+  assert.equal(transcript.getTurns()[0].endMs, 1_550);
+});
+
 test('a timing gap inside a word never inserts a word boundary', () => {
   const transcript = createLiveTranscript();
   add(transcript, 'assistant', 'Назо', 0, 100);

@@ -1,5 +1,7 @@
 'use strict';
 
+const { stripSpeechMarkup } = require('./voice-transcript');
+
 function createLiveTranscript({
   maxChars = 100_000,
   maxEvents = 12_000,
@@ -21,6 +23,8 @@ function createLiveTranscript({
   let cachedTurns = null;
 
   function hasWordBoundary(previous, next) {
+    // Older Live greetings sometimes end in a truncated closing tag instead of punctuation.
+    if (/<\/say>?$/iu.test(previous) && !next.startsWith('>')) return true;
     if (/\s$/u.test(previous) || /^\s/u.test(next)) return true;
     if (/\d[.:,]$/u.test(previous) && /^\d/u.test(next)) return false;
     return /[.!?;:,\u2026\u3002\uff01\uff1f]$/u.test(previous);
@@ -70,6 +74,10 @@ function createLiveTranscript({
           turn.arrivalIndex = Math.min(turn.arrivalIndex, fragment.arrivalIndex);
         }
       }
+    }
+    // A single tag can span multiple out-of-order deltas. Clean only assembled display turns.
+    for (const turn of turns) {
+      if (turn.role === 'assistant') turn.text = stripSpeechMarkup(turn.text);
     }
     return turns.filter((turn) => turn.text.trim())
       .sort((left, right) => left.startMs - right.startMs || left.arrivalIndex - right.arrivalIndex)

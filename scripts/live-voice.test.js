@@ -130,6 +130,19 @@ test('Live converts nested Realtime function definitions without making optional
   assert.deepEqual(config.tools, [{ type: 'function', name: 'booking', parameters, strict: false }]);
 });
 
+test('a fresh Live greeting ends in the exact spoken phrase, without speech tags or trailing instructions', async (t) => {
+  const greetingText = 'Здравствуйте! Я ИИ-секретарь салона «Катюша». На какую услугу хотите записаться?';
+  const h = harness(t, { greetingText });
+  await ready(h);
+  const { input } = h.socket.sent[0].session;
+  assert.equal(input.length, 1);
+  assert.equal(input[0].role, 'developer');
+  const { text } = input[0].content[0];
+  assert.equal(text.endsWith('\n' + greetingText), true);
+  assert.equal(text.split(greetingText).length, 2);
+  assert.doesNotMatch(text, /[<>]/);
+});
+
 test('greeting history uses one developer input_text and records already-played greetings', async (t) => {
   const h = harness(t, { greetingText: 'Hello caller', greetingPlayed: true });
   await ready(h);

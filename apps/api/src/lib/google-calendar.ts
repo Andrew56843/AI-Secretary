@@ -326,6 +326,13 @@ function parseExplicitTimeFromCallerTurn(turn: string) {
   return { hours, minutes };
 }
 
+function getCallerTurns(transcript: string | null | undefined) {
+  return Array.from(
+    String(transcript ?? "").matchAll(/^[ \t]*(?:User|Caller|Клиент)[ \t]*:[ \t]*([^\r\n]+)/gimu),
+    (match) => match[1] ?? ""
+  );
+}
+
 export function inferRequestedStartDateTime(
   action: CalendarActionExtraction,
   transcript: string | null | undefined
@@ -337,10 +344,7 @@ export function inferRequestedStartDateTime(
     return null;
   }
 
-  const callerTurns = Array.from(
-    String(transcript ?? "").matchAll(/(?:^|\n)\s*(?:User|Caller|Клиент)\s*:\s*([^\n]+)/giu),
-    (match) => match[1] ?? ""
-  );
+  const callerTurns = getCallerTurns(transcript);
   let requestedTime: ReturnType<typeof parseExplicitTimeFromCallerTurn> = null;
   for (let index = callerTurns.length - 1; index >= 0 && !requestedTime; index--) {
     requestedTime = parseExplicitTimeFromCallerTurn(callerTurns[index]!);
@@ -511,6 +515,45 @@ function normalizeSearchText(value: string | null | undefined) {
     .trim();
 }
 
+export function hasConflictingCalendarName(action: CalendarActionExtraction, transcript: string) {
+  if (action.action !== "CREATE") return false;
+
+  const turns = getCallerTurns(transcript);
+  const normalize = (text: string) => normalizeSearchText(text).replace(/ё/g, "е");
+  const callerText = normalize(turns.join(" "));
+  // An introduction does not identify a different attendee. Leave spelling and group bookings alone.
+  const otherAttendee = /(?:^| )(?:для|двоих|вдвоем|двое|двух человек|не меня|не себя|детей|ребен\p{L}*|доч\p{L}*|сын\p{L}*|жену|мужа|маму|папу|супруг\p{L}*|друга|подругу)(?= |$)/u;
+  const furtherDetails = /(?:^| )(?:по буквам|(?:\p{L} ){2,}\p{L}|фамилия|фамилию)(?= |$)/u;
+  if (otherAttendee.test(callerText) || furtherDetails.test(callerText)) {
+    return false;
+  }
+
+  const names: string[] = [];
+  for (const turn of turns) {
+    const match = turn.match(
+      /(?:^|[\s,.;!?])(?:меня зовут|мо[её] имя|имя)[\s:—–-]+[«"']?(\p{L}{2,40}(?:[-’']\p{L}{1,40})*)[»"']?(?=\s*(?:$|[,.!?;:]|(?:на|завтра|сегодня|послезавтра)\s))/iu
+    );
+    if (match?.[1]) names.push(normalize(match[1]));
+  }
+  if (names.length < 2 || new Set(names).size !== 1) return false;
+
+  const callerWords = new Set(callerText.split(" "));
+  const customerName = normalize(action.customerName ?? "");
+  if (customerName && customerName.split(" ").some((word) => !callerWords.has(word))) return true;
+
+  // An explicit title supersedes customerName in Google Calendar. Do not copy a
+  // rejected read-back into the title or purpose even if the name field is correct.
+  const eventWords = new Set(normalize([action.title, action.reason].join(" ")).split(" "));
+  const readBacks = transcript.matchAll(
+    /^(?:Assi|Assistant|Ассистент):[^\r\n]*?имя(?: записал[аи]?)? как[ \t]+[«"']?(\p{L}{2,40})(?![\p{L}’'-])/gimu
+  );
+  for (const match of readBacks) {
+    const word = normalize(match[1]!);
+    if (!callerWords.has(word) && eventWords.has(word)) return true;
+  }
+  return false;
+}
+
 function hasRescheduleIntent(transcript: string | null | undefined) {
   const text = normalizeSearchText(transcript);
   if (!text) {
@@ -623,6 +666,7 @@ function buildExtractionRequest(input: {
           "CANCEL means the customer clearly asked to cancel an existing event and the assistant agreed to cancel it.",
           "RESCHEDULE means the customer clearly moved an existing event to a new date or time.",
           "Use NONE for vague interest, questions, failed calls, escalation, or conversations without a final calendar action.",
+          "Use only the attendee name stated or corrected by the caller, never an assistant's unconfirmed guess. Do not invent a surname. Put the attendee name in customerName, not title/reason. Return NONE if the attendee's name is disputed and unresolved.",
           "Never return CREATE for a cancellation conversation.",
           "Never return CREATE if the customer asked to reschedule, move, change, or shift an existing event; return RESCHEDULE.",
           "Russian RESCHEDULE clues include: перенести, перенос, передвинуть, сдвинуть, поменять время, изменить время.",
@@ -1700,6 +1744,9 @@ async function executeNormalizedCalendarAction(input: {
   timeZone: string;
   policy: CalendarSchedulePolicy;
 }) {
+  if (hasConflictingCalendarName(input.action, input.transcript)) {
+    return { status: "skipped", action: "CREATE", reason: "CUSTOMER_NAME_NEEDS_CONFIRMATION" } as const;
+  }
   switch (input.action.action) {
     case "CREATE":
       return createGoogleCalendarEvent({

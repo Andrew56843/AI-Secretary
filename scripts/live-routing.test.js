@@ -7,10 +7,11 @@ const test = require('node:test');
 const vm = require('node:vm');
 const { createLiveCallState } = require('../live-call-state');
 const { createLiveTranscript } = require('../live-transcript');
+const { createLiveNameCheck } = require('../live-caller-name');
 const { canForwardCall } = require('../voice-forwarding');
 const { createVoiceLeveler } = require('../voice-level');
 const { createDownsampler24kTo8k } = require('../audio-resampling');
-const { sanitizeRealtimeTranscript } = require('../voice-transcript');
+const { reconcileCallerNames, sanitizeRealtimeTranscript, stripSpeechMarkup } = require('../voice-transcript');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8').replace(/\r\n/g, '\n');
 
@@ -29,6 +30,7 @@ const openLiveCode = section('  function openLive() {', '\n  function openRealti
 const cleanupCode = section('  function cleanup(', '\n  function openLive()');
 const meanAbsCode = section('function meanAbsPcm16(', '\nfunction clampPcm16(');
 const upsampleCode = section('function upsample8kTo24k(', '// ---------- Voice profile config ----------');
+const matchFinal = vm.runInNewContext(section('function normalizeAssistantText(', '\nfunction meanAbsPcm16(') + '\nisAssistantFinalText');
 
 function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = false, forwardingOnComplete = forwarding, forwardingOnStalemate = forwarding, redirectAllowed = false, deferClose = false, voice = 'marin', livePhoneGains = {} } = {}) {
   let time = 1_000;
@@ -53,7 +55,8 @@ function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = fal
     fs: { appendFileSync: (_file, data) => calls.rawDeltas.push(...data.trim().split('\n').map((line) => JSON.parse(line))) },
     buildSessionUpdate: () => ({ session: { instructions: 'Account rules.' } }),
     isCalendarToolEnabled: () => false,
-    isAssistantFinalText: (text) => /goodbye\./i.test(text),
+    isAssistantFinalText: (text) => /goodbye\./i.test(text) || matchFinal(text),
+    createLiveNameCheck, stripSpeechMarkup,
     canForwardCall, createLiveTranscript, createVoiceLeveler, livePhoneGains,
     createLiveCallState: (options) => createLiveCallState({ ...options, now: () => time }),
     commitAssistantTranscript: (text) => calls.transcripts.push(['assistant', text]),
@@ -245,6 +248,110 @@ test('Live completion waits for sparse audible output playback, not its average 
   f.at(2_100);
   f.tick();
   assert.equal(f.calls.hangups.length, 1);
+});
+
+test('Live completes a confirmed Russian farewell without a tool, unless interrupted', () => {
+  for (const mode of ['hangup', 'interrupted', 'transfer']) {
+    const f = liveFixture({ forwarding: true, forwardingOnComplete: mode === 'transfer', redirectAllowed: true });
+    const { onTranscript, onAudio } = f.options();
+    onTranscript({ role: 'assistant', text: 'Готово, запись перенесена. Всё верно?', startMs: 28600, endMs: 33800 });
+    f.tick();
+    f.at(37000);
+    onTranscript({ role: 'assistant', text: ' Тогда', startMs: 36800, endMs: 37000 });
+    onTranscript({ role: 'user', text: ' Да', startMs: 37000, endMs: 37200 });
+    onTranscript({ role: 'assistant', text: ' спасибо, хорошего дня, до свидания.', startMs: 37000, endMs: 39400 });
+    onAudio(Buffer.alloc(960, 8));
+    f.at(39500);
+    f.tick();
+    assert.equal(f.calls.hangups.length, 0);
+    if (mode === 'interrupted') {
+      onTranscript({ role: 'user', text: ' А можно ещё вопрос?', startMs: 39600, endMs: 40500 });
+    }
+    f.at(41000);
+    f.tick();
+    f.tick();
+    assert.equal(f.calls.redirects.length, mode === 'transfer' ? 1 : 0);
+    assert.equal(f.calls.hangups.length, mode === 'hangup' ? 1 : 0);
+    if (mode === 'hangup') assert.equal(f.calls.hangups[0].reason, 'live_confirmed_farewell');
+  }
+});
+
+test('Live rechecks a disputed introduction on caller-only audio, never writes the wrong calendar name', async () => {
+  const f = liveFixture();
+  const actions = [], clips = [];
+  const calendarCode = section('  function parseToolArguments(', '\n  function cancelActiveResponse(');
+  const wavCode = section('function makeWavHeader(', '\nfunction patchWavHeader(');
+  Object.assign(f.context, {
+    callerWav: { fd: 13, bytes: 48000, sampleRate: 8000 },
+    sendPlatformCalendarAction: async ({ action }) => {
+      actions.push(action.action);
+      return { result: { status: 'availability' }, assistantInstruction: 'Свободно.' };
+    },
+    openAiTranscribeWav: async (bytes) => {
+      clips.push(bytes);
+      return clips.length === 1 ? 'Меня зовут Андрей. Завтра на двенадцать.' : 'Имя Андрей.';
+    },
+  });
+  f.context.fs.readSync = (fd, out, offset, size, pos) => {
+    assert.equal(fd, 13);
+    assert.ok(pos >= 44 && pos + size <= f.context.callerWav.bytes + 44);
+    out.fill(42, offset, offset + size);
+    return size;
+  };
+  Object.assign(f.context.CONFIG, { postCallLogEnabled: true, postCallAudioTranscriptionEnabled: true });
+  vm.runInNewContext(wavCode + '\n' + calendarCode, f.context);
+  const { onReady, onToolCall, onTranscript } = f.options();
+  onReady({});
+  const calendar = (action, customerName) => onToolCall({
+    name: 'callsec_calendar_action', callId: 'calendar', arguments: JSON.stringify({ action, customerName }),
+  });
+  f.context.callerWav.bytes = 36 * 16000;
+  onTranscript({ role: 'user', text: 'Меня зовут Андрей Чина, завтра на 12:00', startMs: 22400, endMs: 25600 });
+  onTranscript({ role: 'assistant', text: 'Подтверждаете номер?', startMs: 25800, endMs: 30200 });
+  onTranscript({ role: 'user', text: 'Да', startMs: 32400, endMs: 32600 });
+  const slots = await calendar('FIND_SLOTS');
+  assert.match(slots.assistantInstruction, /Свободно.*Андрей/);
+  assert.doesNotMatch(slots.assistantInstruction, /Чина/);
+  assert.equal(clips[0].toString('ascii', 0, 4), 'RIFF');
+  assert.equal(clips[0].readUInt32LE(40), clips[0].length - 44);
+  assert.ok(clips[0].length <= 12 * 16000 + 44);
+  assert.equal((await calendar('CREATE', 'Андрей Чина')).ok, false);
+  assert.equal(clips.length, 1);
+  f.context.callerWav.bytes = 85 * 16000;
+  onTranscript({ role: 'user', text: ' Имя', startMs: 69200, endMs: 69400 });
+  onTranscript({ role: 'user', text: ' Андрич', startMs: 70200, endMs: 70400 });
+  const check = await onToolCall({ name: 'callsec_check_caller_name', arguments: '{}' });
+  assert.match(check.assistantInstruction, /по буквам/);
+  assert.equal((await calendar('CREATE', 'Андрич')).ok, false);
+  assert.deepEqual(actions, ['FIND_SLOTS']);
+  assert.equal(clips.length, 2);
+  onTranscript({ role: 'assistant', text: ' Уточните по буквам?', startMs: 75000, endMs: 76000 });
+  onTranscript({ role: 'user', text: ' А-н-д-р-е-й.', startMs: 78000, endMs: 79000 });
+  await calendar('CREATE', 'Андрей');
+  assert.deepEqual(actions, ['FIND_SLOTS', 'CREATE']);
+  assert.equal(clips.length, 2);
+});
+
+test('name checks respect caller spelling, other attendees, a disabled recognizer and per-call request bounds', async () => {
+  const user = (text, startMs = 0) => ({ role: 'user', text, startMs, endMs: startMs + 1000 });
+  let requests = 0;
+  const checker = createLiveNameCheck(async () => { requests++; throw new Error('timeout'); });
+  assert.equal(await checker.check([user('Меня зовут Вера. Записываю дочку.')]), null);
+  assert.equal(await checker.check([user('Сколько стоит стрижка?')]), null);
+  assert.equal(requests, 0);
+  const turns = [user('Меня зовут Сергей.')];
+  const original = await checker.check(turns);
+  assert.equal(original.candidate, 'Сергей');
+  assert.equal(checker.blocksBooking(original, { action: 'CREATE', customerName: 'Сергей' }), false);
+  for (let i = 1; i < 6; i++) {
+    turns.push(user('Имя Сергеич.', i * 2000));
+    const disputed = await checker.check(turns);
+    assert.equal(checker.blocksBooking(disputed, { action: 'CREATE', customerName: 'Сергеич' }), true);
+    assert.equal(checker.blocksBooking(disputed, { action: 'CANCEL', customerName: 'Сергей' }), false);
+  }
+  assert.equal(requests, 3);
+  const second = createLiveNameCheck(async () => 'Меня зовут Анна-Мария.');
+  assert.equal((await second.check([user('Меня зовут Анна-Мария.')])).candidate, 'Анна-Мария');
 });
 
 test('Live provider failure hangs up when an authorized transfer route is unavailable', () => {
@@ -490,7 +597,7 @@ test('native Live recovery uses caller-only audio and skips mixed diarization wi
       DEFAULT_TRANSCRIPTION_PROMPT: '', POST_CALL_LOG_SYSTEM_PROMPT: '',
       openAiTranscribeWav: async () => { callerRequests += 1; return 'Recovered caller answer.'; },
       openAiTranscribeDiarizedWav: async () => { mixedRequests += 1; return { segments: [] }; },
-      formatDiarizedTranscript: () => ({ text: '', assistantScore: 0 }),
+      formatDiarizedTranscript: () => ({ text: '', assistantScore: 0 }), reconcileCallerNames,
       buildPostCallLogUserPrompt: () => 'Local fixture prompt.',
       openAiPostJson: async () => ({ choices: [{ message: { content: '{"userTurns":[]}' } }] }),
       buildCanonicalTranscript: (raw, _response, caller) => `${raw}\nUser: ${caller}`,

@@ -54,6 +54,132 @@ test('silence, farewell transcripts and backend completion never request a finis
   assert.deepEqual(f.finishes, []);
 });
 
+function russianFixture() {
+  const f = fixture({ isFinalText: (text) => !text.includes('?') && /до свидания|хорошего дня|всего доброго/iu.test(text) });
+  const send = (role, text, startMs, endMs = startMs + 200) => {
+    f.state.noteTranscriptDelta(role, text, { startMs, endMs });
+    f.state.flush();
+  };
+  return { ...f, send };
+}
+
+test('confirmed reschedule: same-frame caller and goodbye deltas survive polling without an end tool', () => {
+  const f = russianFixture();
+  f.send('assistant', ' Готово, ваша стрижка перенесена на сегодня в 14:00. Всё верно?', 28600, 33800);
+  f.at(37000);
+  f.send('assistant', ' Тогда', 36800);
+  f.send('user', ' Да', 37000);
+  f.send('assistant', ' спасибо', 37000);
+  f.send('assistant', ', хорош', 37600);
+  f.send('assistant', 'его', 37800);
+  f.send('assistant', ' дня', 38000);
+  f.send('assistant', ', до', 38400);
+  f.send('assistant', ' свидания', 38600);
+  f.send('assistant', '.', 39200);
+  f.at(41000);
+  f.state.noteOutputAudio(audiblePcm());
+  assert.equal(f.state.tick({ playbackUntil: 43000 }), false);
+  f.at(43000);
+  assert.equal(f.state.tick({ playbackUntil: 43000 }), false);
+  f.at(43799);
+  assert.equal(f.state.tick(), false);
+  f.at(43800);
+  assert.equal(f.state.tick({ backendPending: true }), false);
+  assert.equal(f.state.tick(), true);
+  assert.equal(f.state.tick(), false);
+  assert.equal(f.finishes.length, 1);
+  assert.equal(f.finishes[0][0], 'live_confirmed_farewell');
+});
+
+test('a late completion tool does not swallow an independently confirmed spoken farewell', () => {
+  const f = russianFixture();
+  f.send('assistant', 'Вопросы остались?', 200);
+  f.send('user', 'Нет', 1000);
+  f.send('assistant', 'До свидания.', 2000);
+  f.state.noteOutputAudio(audiblePcm());
+  f.state.tick({ backendPending: true });
+  f.state.requestFinish();
+  f.at(2000);
+  assert.equal(f.state.tick(), false);
+  f.at(2800);
+  assert.equal(f.state.tick(), true);
+});
+
+test('caller closes explicitly after resuming the conversation; last user caption arrives late', () => {
+  const f = russianFixture();
+  f.send('assistant', 'Да, на линии, чем помочь?', 56200, 57800);
+  f.send('user', ' Не, ', 60800);
+  f.send('user', 'всё', 61200);
+  f.send('user', ', всё', 61600);
+  f.send('user', ' хорошо', 62200);
+  f.send('assistant', ' Хорошо, всего доброго, до свидания.', 64000, 66200);
+  f.state.noteOutputAudio(audiblePcm());
+  f.state.tick();
+  f.at(1500);
+  f.send('user', ', всё', 62400);
+  assert.equal(f.state.tick(), false);
+  f.at(2300);
+  assert.equal(f.state.tick(), true);
+});
+
+test('fallback requires both genuine closure and a spoken goodbye, never a quote or a question', () => {
+  for (const [question, answer, closing] of [
+    ['Записать вас?', 'Да', 'До свидания.'],
+    ['Всё верно?', 'Да, но у меня ещё вопрос.', 'До свидания.'],
+    ['Всё верно?', 'Нет, другой день.', 'До свидания.'],
+    ['Всё верно?', 'Нет, не всё.', 'До свидания.'],
+    ['Всё верно?', 'Не всё хорошо.', 'До свидания.'],
+    ['Что отменить?', 'Всё.', 'До свидания.'],
+    ['Всё верно?', 'Всё?', 'До свидания.'],
+    ['Всё верно?', 'Да', 'Вы сказали «до свидания»?'],
+    ['Всё верно?', 'Да', 'В сообщении написано «до свидания».'],
+    ['Всё верно?', 'Да', 'Хорошего дня. Ещё что-то?'],
+    ['Всё верно?', 'Да', 'Спасибо за звонок. Я уточню.'],
+    ['Всё верно?', 'Да', 'Хорошего дня, но я ещё не закончил.'],
+    ['Всё верно?', 'Да', ''],
+  ]) {
+    const f = russianFixture();
+    f.send('assistant', question, 200);
+    f.send('user', answer, 1000);
+    f.send('assistant', closing, 2000);
+    f.state.noteOutputAudio(audiblePcm());
+    f.state.tick();
+    f.at(10000);
+    assert.equal(f.state.tick(), false, [question, answer, closing].join(' / '));
+  }
+});
+
+test('fallback ignores old audio and is revoked by PCM, a later caller correction or continued output', () => {
+  for (const change of ['no audio', 'pcm', 'correction', 'continuation']) {
+    const f = russianFixture();
+    f.state.noteOutputAudio(audiblePcm());
+    f.at(2000);
+    f.send('assistant', 'Всё верно, вопросов больше нет?', 200);
+    f.send('user', 'Не, нету.', 1000);
+    f.send('assistant', 'Тогда на этом всё, хорошего дня! Спасибо за звонок! До свидания!', 2000);
+    if (change !== 'no audio') f.state.noteOutputAudio(audiblePcm());
+    assert.equal(f.state.tick(), false);
+    f.at(2700);
+    if (change === 'pcm') assert.equal(f.state.noteInputSpeech(), true);
+    if (change === 'correction') f.send('user', 'Подождите!', 3200);
+    if (change === 'continuation') f.send('assistant', ' Или ещё есть вопросы?', 3000);
+    f.at(4000);
+    assert.equal(f.state.tick(), false, change);
+    f.at(8000);
+    assert.equal(f.state.tick(), false, change);
+  }
+});
+
+test('a late native caption preceding the explicit goodbye does not count as a new interruption', () => {
+  const f = russianFixture();
+  f.state.requestFinish();
+  f.send('assistant', 'До свидания!', 4000, 5000);
+  f.send('user', 'Да.', 3600, 3800);
+  f.at(1800);
+  assert.equal(f.state.tick(), true);
+  assert.equal(f.finishes[0][0], 'assistant_completed');
+});
+
 test('an explicit finish request alone, or farewell text preceding it, cannot finish', () => {
   const f = fixture();
   f.state.noteTranscriptDelta('assistant', 'Goodbye.');

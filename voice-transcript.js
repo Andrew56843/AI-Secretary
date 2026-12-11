@@ -1,5 +1,17 @@
 'use strict';
 
+function stripSpeechMarkup(text) {
+  // Live can truncate a closing tag or join it to the next phrase: "!</sayПонял".
+  return String(text || '').replace(
+      /(?:<|&lt;)[ \t]*\/?[ \t]*(?:(?:say(?:-as)?|speak|voice|prosody|break|emphasis|phoneme|lang)(?![a-z-])(?:[ \t][^<>\r\n]*?)?\/?(?:>|&gt;)|say(?![a-z-])|sa?$)/gimu,
+      (tag, offset, source) => {
+        const left = source[offset - 1];
+        const right = source[offset + tag.length];
+        return left && right && !/\s/u.test(left) && /[\p{L}\p{N}]/u.test(right) ? ' ' : '';
+      }
+  );
+}
+
 function normalizeTranscriptComparison(text) {
   return String(text || '')
       .toLowerCase()
@@ -138,10 +150,11 @@ function formatDiarizedTranscript(segments, rawLog) {
 function indexRawTranscript(rawLog) {
   let assistantIndex = 0;
   let userIndex = 0;
+  let firstCallerTurn = null;
   const assistantTurns = [];
   const annotatedLines = [];
 
-  for (const line of String(rawLog || '').split(/\r?\n/)) {
+  for (const line of stripSpeechMarkup(rawLog).split(/\r?\n/)) {
     const assistant = line.match(/^(?:Assi|Assistant):\s*(.*)$/i);
     if (assistant) {
       assistantIndex += 1;
@@ -154,11 +167,69 @@ function indexRawTranscript(rawLog) {
     const user = line.match(/^User:\s*(.*)$/i);
     if (user) {
       userIndex += 1;
+      if (!firstCallerTurn) {
+        firstCallerTurn = { afterAssistantIndex: assistantIndex, text: user[1].trim() };
+      } else if (assistantIndex === firstCallerTurn.afterAssistantIndex) {
+        firstCallerTurn.text += ' ' + user[1].trim();
+      }
       annotatedLines.push(`U${userIndex} (после A${assistantIndex}): ${String(user[1] || '').trim()}`);
     }
   }
 
-  return { assistantTurns, annotatedText: annotatedLines.join('\n') };
+  return { assistantTurns, annotatedText: annotatedLines.join('\n'), firstCallerTurn };
+}
+
+// Only the isolated caller track can corroborate names. Assistant confirmations
+// may repeat the very error the caller was correcting.
+function repeatedCallerName(callerEvidence) {
+  const declaration = /(?<![\p{L}-])((?:меня\s+зовут|имя)[\s,.:«"–—-]+)([а-яё]{3,}(?:-[а-яё]+)?)(?![\p{L}-])/giu;
+  const evidence = String(callerEvidence || '').trim();
+  const names = [...evidence.matchAll(declaration)];
+  if (!names.length) return null;
+  const name = names[0][2];
+  const key = name.toLowerCase();
+  if (names.some((match) => match[2].toLowerCase() !== key)) return null;
+  const words = evidence.toLowerCase().match(/[а-яё]+(?:-[а-яё]+)?/gu) || [];
+  const mentions = words.filter((word) => word === key).length;
+  if (mentions < 2) return null;
+
+  const attested = new Set(words);
+  const firstNameOnly = names.every((match) =>
+    /^[\s»"]*(?:[,;.!?]|$)/u.test(evidence.slice(match.index + match[0].length))
+  );
+  function repair(candidate) {
+    const word = candidate.toLowerCase();
+    if (attested.has(word)) return candidate;
+    // Restrict corrections to close endings. Never turn an unrelated name or
+    // another short answer into the caller's name.
+    const stem = Math.max(4, Math.max(word.length, key.length) - 2);
+    if (word.slice(0, stem) === key.slice(0, stem)) return name;
+    if (word.startsWith(key) && word.length <= key.length + 4) return name;
+    return candidate;
+  }
+
+  function reconcileLine(line) {
+    if (!/^User:/i.test(line)) return line;
+    const standalone = /^(User:\s*[«"]?)([а-яё-]+)(?=[»"!.?,\s]*$)/iu;
+    const corrected = line.replace(standalone, (_, prefix, word) => prefix + repair(word));
+    return corrected.replace(declaration, (match, prefix, word) => prefix + repair(word))
+        .replace(/((?:меня\s+зовут|имя)\s+([а-яё-]+))\s+([а-яё-]+)(?=[,;.!?]|$)/giu,
+            (match, intro, given, extra) => firstNameOnly && given.toLowerCase() === key &&
+                /^[А-ЯЁ][а-яё]{2,}$/u.test(extra) && !attested.has(extra.toLowerCase()) ? intro : match);
+  }
+  function reconcile(log) {
+    return String(log || '').split('\n').map(reconcileLine).join('\n');
+  }
+  function count(log) {
+    const caller = log.split('\n').filter((line) => /^User:/i.test(line)).join(' ');
+    const tokens = caller.toLowerCase().match(/[а-яё]+(?:-[а-яё]+)?/gu) || [];
+    return tokens.filter((word) => word === key).length;
+  }
+  return { reconcile, count, mentions };
+}
+
+function reconcileCallerNames(rawLog, callerEvidence = '') {
+  return repeatedCallerName(callerEvidence)?.reconcile(rawLog) ?? rawLog;
 }
 
 function transcriptEvidenceTokens(value) {
@@ -176,12 +247,20 @@ function buildCanonicalTranscript(rawLog, correctionText, callerEvidence = '') {
 
   const userTurnsByAssistant = new Map();
   for (const turn of parsed.userTurns) {
-    const afterAssistantIndex = Number(turn?.afterAssistantIndex);
-    const text = String(turn?.text || '')
+    let afterAssistantIndex = Number(turn?.afterAssistantIndex);
+    const text = stripSpeechMarkup(turn?.text)
         .replace(/^(?:User|Assi|Assistant):\s*/i, '')
+        .replace(/[\r\n]+/g, ' ')
         .trim();
     if (!Number.isInteger(afterAssistantIndex) || afterAssistantIndex < 0 || afterAssistantIndex > indexed.assistantTurns.length || !text) {
       throw new Error('post-call correction contains an invalid user turn');
+    }
+    // Do not move an already timestamped caller request in front of the greeting.
+    const first = indexed.firstCallerTurn;
+    if (!userTurnsByAssistant.size && afterAssistantIndex === 0 && first?.afterAssistantIndex > 0 &&
+        transcriptTokens(text).length >= 3 &&
+        spokenTextSimilarity(first.text, text) >= 0.7) {
+      afterAssistantIndex = first.afterAssistantIndex;
     }
     const bucket = userTurnsByAssistant.get(afterAssistantIndex) || [];
     bucket.push(text);
@@ -203,10 +282,17 @@ function buildCanonicalTranscript(rawLog, correctionText, callerEvidence = '') {
     throw new Error('post-call correction removed every caller turn');
   }
 
+  const name = repeatedCallerName(callerEvidence);
+  const proposed = lines.join('\n');
+  const result = name ? name.reconcile(proposed) : proposed;
+  // Token-set coverage alone cannot see a dropped repeated correction.
+  if (name && name.count(result) !== name.mentions && name.count(name.reconcile(rawLog)) === name.mentions) {
+    throw new Error('post-call correction changed corroborated caller name repetitions');
+  }
   const evidenceTokens = new Set(transcriptEvidenceTokens(callerEvidence));
   if (evidenceTokens.size >= 4) {
     const resultTokens = new Set(transcriptEvidenceTokens(
-      lines
+      result.split('\n')
           .filter((line) => line.startsWith('User: '))
           .join(' ')
     ));
@@ -216,11 +302,11 @@ function buildCanonicalTranscript(rawLog, correctionText, callerEvidence = '') {
       throw new Error(`post-call correction covers only ${Math.round(coverage * 100)}% of caller evidence`);
     }
   }
-  return lines.join('\n');
+  return result;
 }
 
 function sanitizeRealtimeTranscript(rawLog, callInfo = {}) {
-  const lines = String(rawLog || '').split(/\r?\n/);
+  const lines = stripSpeechMarkup(rawLog).split(/\r?\n/);
   const parsed = lines.map(parseTranscriptLine);
   const previousAssistantTexts = [];
   const references = [
@@ -272,12 +358,14 @@ function sanitizeRealtimeTranscript(rawLog, callInfo = {}) {
 }
 
 module.exports = {
+  stripSpeechMarkup,
   buildCanonicalTranscript,
   findLikelyTranscriptionPromptLeak,
   formatDiarizedTranscript,
   indexRawTranscript,
   isLikelyAssistantEcho,
   normalizeTranscriptComparison,
+  reconcileCallerNames,
   sanitizeRealtimeTranscript,
   spokenTextSimilarity,
 };

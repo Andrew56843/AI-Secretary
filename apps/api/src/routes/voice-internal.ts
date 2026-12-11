@@ -559,6 +559,13 @@ function buildDefaultSummary(status: CallStatus, customerPhone: string) {
 }
 
 function buildCalendarToolAssistantInstruction(result: CalendarAutomationResult, action: z.infer<typeof calendarActionInputSchema>) {
+  if (result.status === "skipped" && result.reason === "CUSTOMER_NAME_NEEDS_CONFIRMATION") {
+    return [
+      "Запись не создана: имя расходится с повторным ответом клиента. Не повторяй ошибочный вариант.",
+      "Попроси назвать имя по буквам. Повтори только уточнённое имя и дождись его подтверждения перед новой попыткой.",
+      "Не добавляй фамилию от себя. Передай имя только в customerName, а услугу отдельно в title и reason."
+    ].join(" ");
+  }
   if (result.status === "availability") {
     if (result.requestedSlot?.available) {
       return [
