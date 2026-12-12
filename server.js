@@ -14,16 +14,14 @@ const WebSocket = require('ws');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 const { SocksProxyAgent } = require('socks-proxy-agent');
 const {
-  buildCanonicalTranscript,
   findLikelyTranscriptionPromptLeak,
   formatDiarizedTranscript,
-  indexRawTranscript,
   isLikelyAssistantEcho,
-  reconcileCallerNames,
-  sanitizeRealtimeTranscript,
   spokenTextSimilarity,
   stripSpeechMarkup,
 } = require('./voice-transcript');
+const { getSpeechActivity } = require('./voice-activity');
+const { anchorTranscript, completeTranscript } = require('./voice-timeline');
 const {
   buildOutboundCallFile,
   getOutboundCallerId,
@@ -36,6 +34,7 @@ const { checkSipLineHealth, isSipRecoveryBlocked } = require('./sip-line-health'
 const { createCallTiming, getCompletedCallSeconds } = require('./call-timing');
 const { createDownsampler24kTo8k } = require('./audio-resampling');
 const { getDueFrameCount, getNextTickDelayMs } = require('./audio-playout');
+const { createRealtimePlayout } = require('./realtime-playout');
 const { createLiveVoiceSession } = require('./live-voice');
 const { createLiveCallState } = require('./live-call-state');
 const { createLiveTranscript } = require('./live-transcript');
@@ -125,8 +124,6 @@ const CONFIG = {
   playbackAssistantGain: Number(process.env.PLAYBACK_ASSISTANT_GAIN || 1.0),
   playbackTargetPeak: Number(process.env.PLAYBACK_TARGET_PEAK || 0.9),
   postCallLogEnabled: String(process.env.POST_CALL_LOG_ENABLED || 'true') === 'true',
-  postCallLogModel: process.env.POST_CALL_LOG_MODEL || 'gpt-4o-mini',
-  postCallLogTimeoutMs: Number(process.env.POST_CALL_LOG_TIMEOUT_MS || 45_000),
   postCallAudioTranscriptionEnabled:
       String(process.env.POST_CALL_AUDIO_TRANSCRIPTION_ENABLED || 'true') === 'true',
   postCallAudioTranscriptionModel:
@@ -140,7 +137,6 @@ const CONFIG = {
   postCallDiarizationTimeoutMs:
       Number(process.env.POST_CALL_DIARIZATION_TIMEOUT_MS || 120_000),
   postCallAudioMaxBytes: Number(process.env.POST_CALL_AUDIO_MAX_BYTES || 25_000_000),
-  postCallLogMaxChars: Number(process.env.POST_CALL_LOG_MAX_CHARS || 20_000),
   transcriptionPromptMaxChars: Number(process.env.TRANSCRIPTION_PROMPT_MAX_CHARS || 1024),
   postCallLogFinalizeDelayMs: Number(process.env.POST_CALL_LOG_FINALIZE_DELAY_MS || 750),
   postCallLogMinRawTurns: Number(process.env.POST_CALL_LOG_MIN_RAW_TURNS || 2),
@@ -291,64 +287,6 @@ function splitTelegramText(text, limit = 3900) {
   }
   if (rest) chunks.push(rest);
   return chunks;
-}
-
-function openAiPostJson(apiPath, body, timeoutMs = 45_000) {
-  return new Promise((resolve, reject) => {
-    if (!CONFIG.openAiApiKey) {
-      reject(new Error('OPENAI_API_KEY is empty'));
-      return;
-    }
-    if (!proxyAgent) {
-      reject(new Error('OPENAI_PROXY_URL is empty; refusing post-call OpenAI request without proxy'));
-      return;
-    }
-
-    const payload = JSON.stringify(body);
-    const req = https.request(
-        {
-          hostname: 'api.openai.com',
-          path: apiPath,
-          method: 'POST',
-          agent: proxyAgent,
-          timeout: timeoutMs,
-          headers: {
-            Authorization: `Bearer ${CONFIG.openAiApiKey}`,
-            'content-type': 'application/json',
-            'content-length': Buffer.byteLength(payload),
-          },
-        },
-        (res) => {
-          const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
-          res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
-            let json = null;
-            try {
-              json = text ? JSON.parse(text) : {};
-            } catch {
-              reject(new Error(`OpenAI returned non-JSON response: ${text.slice(0, 300)}`));
-              return;
-            }
-
-            if (res.statusCode < 200 || res.statusCode >= 300) {
-              const msg = json?.error?.message || text.slice(0, 300) || `HTTP ${res.statusCode}`;
-              reject(new Error(`OpenAI post-call request failed: ${msg}`));
-              return;
-            }
-
-            resolve(json);
-          });
-        }
-    );
-
-    req.on('timeout', () => {
-      req.destroy(new Error(`OpenAI post-call request timeout after ${timeoutMs}ms`));
-    });
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
 }
 
 function multipartField(boundary, name, value) {
@@ -508,6 +446,7 @@ function openAiTranscribeDiarizedWav(filePath, timeoutMs = 120_000) {
           path: '/v1/audio/transcriptions',
           method: 'POST',
           agent: proxyAgent,
+          signal: AbortSignal.timeout(timeoutMs),
           timeout: timeoutMs,
           headers: {
             Authorization: `Bearer ${CONFIG.openAiApiKey}`,
@@ -1085,50 +1024,6 @@ function appendJsonl(filePath, obj) {
   fs.appendFileSync(filePath, JSON.stringify(obj) + '\n', 'utf8');
 }
 
-const POST_CALL_LOG_SYSTEM_PROMPT = `
-Ты восстанавливаешь только реплики клиента в телефонном разговоре с AI-секретарём.
-Верни строгий JSON по заданной схеме. Не возвращай markdown или пояснения.
-
-Правила:
-- Не возвращай реплики Assi: программа добавит их сама из точного журнала синтеза.
-- afterAssistantIndex — номер последней уже прозвучавшей реплики A перед этой репликой клиента; 0 означает речь до первой реплики A.
-- Верни каждую реальную реплику клиента ровно один раз и в хронологическом порядке.
-- Для ролей и места реплик в разговоре используй диаризацию общего аудио. Короткие фрагменты во время одновременной речи могут быть разделены неточно, поэтому сверяй их с чистой дорожкой клиента и точными строками Assi.
-- Для точных слов клиента используй чистую дорожку клиента как основной источник, а диаризацию и realtime-строки User как взаимную проверку. Сохраняй смысл, числа, даты, время, имена и отрицания буквально.
-- Если клиент несколько раз называет или исправляет имя, сохрани каждое исправление по чистой дорожке. Не копируй ошибочный вариант из ответа секретаря в слова клиента.
-- Если диаризации нет, сохраняй порядок относительно реплик A по индексированному логу. Не ставь ответ клиента раньше приветствия или вопроса, на который он ответил.
-- Если в чистой дорожке есть реальная реплика клиента, которой нет в realtime-логе, обязательно верни её, определив место по диаризации и контексту.
-- Никогда не удаляй намерение клиента создать, перенести или отменить запись. При расхождении формулировки используй чистую дорожку клиента.
-- В телефонном канале речь AI иногда возвращается эхом и ошибочно попадает в строку User.
-- Если строка User отсутствует в аудио и похожа на шум, эхо, реплику AI, приветствие или текст сценария, не возвращай её.
-- Не выдумывай новые факты, услуги, адреса, имена, суммы и номера.
-- Не исправляй ошибочные действия самого секретаря и не переписывай разговор так, будто он прошёл лучше: транскрипт должен честно показывать, что было сказано.
-- Если фразу невозможно восстановить уверенно, верни text: "[неразборчиво]".
-- Если понятно только частично, оставь понятную часть и добавь "[неразборчиво]".
-`.trim();
-
-function buildPostCallLogUserPrompt(rawLog, callInfo = {}, callerAudioTranscript = '', diarizedTranscript = '') {
-  const clipped = String(rawLog || '').slice(0, CONFIG.postCallLogMaxChars);
-  const indexed = indexRawTranscript(clipped);
-  const callerAudio = String(callerAudioTranscript || '').slice(0, CONFIG.postCallLogMaxChars);
-  return [
-    `DID: ${callInfo.did || '-'}`,
-    `Caller: ${callInfo.callerId || '-'}`,
-    `Direction: ${callInfo.direction || '-'}`,
-    `Greeting: ${String(callInfo.greetingText || '-').slice(0, 800)}`,
-    `Assistant scenario: ${String(callInfo.instructions || '-').slice(0, 4000)}`,
-    '',
-    'Распознавание чистой дорожки клиента (только его речь, по порядку):',
-    callerAudio || '[недоступно]',
-    '',
-    'Диаризация общего аудио (время, роль, распознанный текст):',
-    String(diarizedTranscript || '').slice(0, CONFIG.postCallLogMaxChars) || '[недоступно]',
-    '',
-    'Индексированный сырой лог (A — точный синтез AI, U — предварительное realtime-распознавание клиента):',
-    indexed.annotatedText || '[пустой лог]',
-  ].join('\n');
-}
-
 function getRawTranscriptStats(rawLog) {
   const lines = String(rawLog || '')
       .split(/\r?\n/)
@@ -1196,67 +1091,9 @@ async function buildProcessedCallLog(rawLog, callInfo = {}) {
     logErr('[POSTCALL]', `audio diarization failed: ${String(diarizationResult.reason?.message || diarizationResult.reason)}`);
   }
 
-  rawLog = reconcileCallerNames(rawLog, callerAudioTranscript);
-  callInfo.onReconciled?.(rawLog);
-  const basePrompt = buildPostCallLogUserPrompt(rawLog, callInfo, callerAudioTranscript, diarizedTranscript);
-  let lastError = null;
-
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const response = await openAiPostJson('/v1/chat/completions', {
-      model: CONFIG.postCallLogModel,
-      temperature: 0,
-      max_tokens: 2400,
-      response_format: {
-        type: 'json_schema',
-        json_schema: {
-          name: 'callsec_caller_turns',
-          strict: true,
-          schema: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              userTurns: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  additionalProperties: false,
-                  properties: {
-                    afterAssistantIndex: { type: 'integer', minimum: 0 },
-                    text: { type: 'string', minLength: 1 },
-                  },
-                  required: ['afterAssistantIndex', 'text'],
-                },
-              },
-            },
-            required: ['userTurns'],
-          },
-        },
-      },
-      messages: [
-        { role: 'system', content: POST_CALL_LOG_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: attempt === 1
-            ? basePrompt
-            : `${basePrompt}\n\nПредыдущий ответ не прошёл проверку полноты. Верни все реальные реплики клиента из чистой дорожки, ничего не сокращая.`,
-        },
-      ],
-    }, CONFIG.postCallLogTimeoutMs);
-
-    const text = response?.choices?.[0]?.message?.content?.trim();
-    if (!text) {
-      lastError = new Error('OpenAI post-call log response is empty');
-      continue;
-    }
-    try {
-      return buildCanonicalTranscript(rawLog, text, callerAudioTranscript);
-    } catch (error) {
-      lastError = error;
-      logErr('[POSTCALL]', `canonical transcript validation failed; attempt=${attempt}: ${String(error?.message || error)}`);
-    }
-  }
-
-  throw lastError || new Error('OpenAI post-call log response is invalid');
+  const completed = completeTranscript(callInfo.timeline, callerAudioTranscript, callInfo);
+  callInfo.onReconciled?.(completed);
+  return completed.text;
 }
 
 function normalizeAssistantText(text) {
@@ -2337,6 +2174,10 @@ const audioServer = net.createServer((socket) => {
   let redirectRequested = false;
   let skipFinalCallLog = false;
   let currentResponseId = null;
+  const playout = createRealtimePlayout();
+  const realtimeTurns = [];
+  const realtimeSpeech = new Map();
+  let realtimeBufferedMs = 0;
   let handshakeTimer = null;
 
   let outboundQueue = [];
@@ -2631,8 +2472,49 @@ const audioServer = net.createServer((socket) => {
     writeJson(metaPath, { summary, meta, clientCfg });
   }
 
+  function markRealtimeSpeech(itemId, field, audioMs) {
+    if (!itemId) return;
+    const nowMs = summary.callerFrames * CONFIG.asteriskFrameMs;
+    const inputMs = summary.pcm24BytesToOpenAI * 500 / CONFIG.modelSampleRate;
+    // VAD counts only uploaded audio. A cached greeting can buffer the first
+    // frames, followed by a gap if the handshake outlasts the buffer.
+    const offsetMs = audioMs < realtimeBufferedMs ? 0 : Math.max(0, nowMs - inputMs);
+    const span = realtimeSpeech.get(itemId) || {};
+    span[field] = Number.isFinite(audioMs) && audioMs >= 0 ? Math.min(nowMs, audioMs + offsetMs) : nowMs;
+    realtimeSpeech.set(itemId, span);
+  }
+
+  function getRealtimeTurns() {
+    const turns = [];
+    for (const turn of realtimeTurns) {
+      if (turn.role === 'user') {
+        turns.push(turn);
+        continue;
+      }
+      const played = playout.get(turn.responseId);
+      if (!played || played.omitted) continue;
+      const partial = turn.partial || played.partial;
+      turns.push({ ...turn, ...played, partial, text: partial ? '[реплика прервана]' : turn.text });
+    }
+    return turns.sort((a, b) => a.startMs - b.startMs);
+  }
+
   function pushTranscript(role, text, extra = {}) {
-    if (!transcriptPath || !text) return;
+    if (!text) return;
+    if (!isLiveCall()) {
+      if (role === 'user') {
+        const span = realtimeSpeech.get(extra.itemId);
+        const nowMs = summary.callerFrames * CONFIG.asteriskFrameMs;
+        const startMs = span?.startMs ?? span?.endMs ?? nowMs;
+        realtimeTurns.push({ role, text, startMs, endMs: Math.max(startMs, span?.endMs ?? nowMs) });
+      } else if (role === 'assistant') {
+        // Text can arrive before the first frame plays. Resolve timings at call end.
+        const responseId = extra.source === 'cached_greeting' ? 'cached_greeting' : extra.responseId || currentResponseId;
+        realtimeTurns.push({ role, text, responseId, partial: Boolean(extra.partial) });
+      }
+      if (role !== 'assistant' && extra.itemId) realtimeSpeech.delete(extra.itemId);
+    }
+    if (!transcriptPath) return;
     appendJsonl(transcriptPath, {
       ts: nowIso(),
       role,
@@ -2733,6 +2615,7 @@ const audioServer = net.createServer((socket) => {
           ? `Call was escalated to the account owner. Direction ${direction}, DID ${summary.did || '-'}, caller ${summary.callerId || '-'}.`
           : `Call was handled by the AI secretary. Direction ${direction}, DID ${summary.did || '-'}, caller ${summary.callerId || '-'}.`,
       transcript: transcriptText || undefined,
+      skipCalendarExtraction: summary.logs?.skipCalendarExtraction === true,
       recordingUrl,
     });
 
@@ -2761,30 +2644,50 @@ const audioServer = net.createServer((socket) => {
     }
   }
 
-  function sendFinalCallLog(rawLog) {
+  async function sendFinalCallLog(rawLog) {
     const realtimeLog = String(rawLog || '').trim();
     const callHeader = getCallTranscriptHeader();
     const realtimeText = `${callHeader}\n${realtimeLog}`.trimEnd();
-    const sanitized = sanitizeRealtimeTranscript(realtimeLog, {
+    let activity = null;
+    if (sessionDir && summary.recordings.talk) {
+      try {
+        const stereo = path.join(sessionDir, summary.recordings.talk);
+        const stat = await fs.promises.stat(stereo);
+        if (stat.size <= 2 * CONFIG.postCallAudioMaxBytes) {
+          activity = getSpeechActivity(await fs.promises.readFile(stereo));
+        }
+      } catch (error) {
+        logErr('[POSTCALL]', 'stereo evidence unavailable: ' + (error.code || 'READ_FAILED'));
+      }
+    }
+    const references = {
       greetingText: clientCfg.greetingText,
       instructions: clientCfg.instructions,
       transcriptionPrompt: clientCfg.transcriptionPrompt,
+    };
+    const timeline = anchorTranscript({
+      turns: isLiveCall() ? liveTranscript?.getTurns() || [] : getRealtimeTurns(),
+      liveOriginMs: isLiveCall() ? summary.liveOriginMs ?? 0 : null,
+      activity, references,
     });
-    const safeRealtimeLog = sanitized.text;
+    summary.logs.stereoTiming = Boolean(activity);
+    summary.logs.skipCalendarExtraction = timeline.uncertain || summary.logs.liveTranscript?.complete === false;
+    const safeRealtimeLog = timeline.text;
     let fallbackText = `${callHeader}\n${safeRealtimeLog}`.trimEnd();
     const rawStats = getRawTranscriptStats(safeRealtimeLog);
 
-    if (sanitized.suppressed.length > 0) {
-      summary.turns.postCallSuppressed = sanitized.suppressed.length;
-      log('[POSTCALL]', `suppressed ${sanitized.suppressed.length} transcript leak/echo turn(s)`);
+    if (timeline.suppressed.length > 0) {
+      summary.turns.postCallSuppressed = timeline.suppressed.length;
+      log('[POSTCALL]', 'suppressed ' + timeline.suppressed.length + ' transcript leak/echo turn(s)');
     }
 
     if (realtimeTranscriptTextPath) {
       fs.writeFileSync(realtimeTranscriptTextPath, realtimeText + '\n', 'utf8');
     }
 
-    const canRecoverLiveCallerAudio = isLiveCall() && summary.callerFrames > 0 && sessionDir && summary.recordings.caller;
-    if ((rawStats.userTurns === 0 || rawStats.turns < CONFIG.postCallLogMinRawTurns) && !canRecoverLiveCallerAudio) {
+    const canRecoverCallerAudio = (activity ? activity.user.length > 0 : isLiveCall()) &&
+        summary.callerFrames > 0 && sessionDir && summary.recordings.caller;
+    if ((rawStats.userTurns === 0 || rawStats.turns < CONFIG.postCallLogMinRawTurns) && !canRecoverCallerAudio) {
       summary.logs.processedStatus = 'skipped';
       summary.logs.processedError = `not enough realtime transcript turns: user=${rawStats.userTurns}, assistant=${rawStats.assistantTurns}`;
       summary.logs.processedAt = nowIso();
@@ -2797,16 +2700,14 @@ const audioServer = net.createServer((socket) => {
       return;
     }
 
-    buildProcessedCallLog(safeRealtimeLog, {
-      did: summary.did,
-      callerId: summary.callerId,
-      clientId: summary.clientId,
-      direction: summary.direction,
-      greetingText: clientCfg.greetingText,
-      instructions: clientCfg.instructions,
-      transcriptionPrompt: clientCfg.transcriptionPrompt,
+    return buildProcessedCallLog(safeRealtimeLog, {
+      timeline, ...references,
       nativeLiveTranscript: isLiveCall(),
-      onReconciled: (text) => { fallbackText = (callHeader + '\n' + text).trimEnd(); },
+      onReconciled: ({ text, uncertain, recovered }) => {
+        fallbackText = (callHeader + '\n' + text).trimEnd();
+        summary.logs.skipCalendarExtraction ||= uncertain;
+        summary.logs.recoveredCallerTurns = recovered;
+      },
       callerWavPath: sessionDir && summary.recordings.caller
           ? path.join(sessionDir, summary.recordings.caller)
           : null,
@@ -2856,6 +2757,10 @@ const audioServer = net.createServer((socket) => {
   }
 
   function rememberAssistantTalkFrame(frame) {
+    if (!isLiveCall()) {
+      const nextFrame = talkWav ? summary.talkFrames + talkAssistantFrames.length : summary.callerFrames;
+      playout.sent(frame.length, nextFrame * CONFIG.asteriskFrameMs);
+    }
     if (!talkWav || !frame?.length) return;
     talkAssistantFrames.push(Buffer.from(frame));
   }
@@ -2874,6 +2779,7 @@ const audioServer = net.createServer((socket) => {
   }
 
   function clearOutboundAudio(reason = 'clear') {
+    if (!isLiveCall()) playout.cleared();
     responseAudioDone = false;
     pendingFinalHangupReason = null;
     finalHangupTimer = null;
@@ -2927,6 +2833,7 @@ const audioServer = net.createServer((socket) => {
     if (outboundAssemble.length) {
       const last = Buffer.alloc(CONFIG.asteriskFrameBytes);
       outboundAssemble.copy(last, 0, 0, outboundAssemble.length);
+      playout.generated(null, last.length - outboundAssemble.length);
       outboundQueue.push(last);
       outboundAssemble = Buffer.alloc(0);
       assistantPlaybackUntil = Math.max(assistantPlaybackUntil, Date.now()) + CONFIG.asteriskFrameMs;
@@ -2977,6 +2884,7 @@ const audioServer = net.createServer((socket) => {
     clientCfg.greetingAudioPlayed = true;
     summary.greetingSource = 'cached_tts';
     commitAssistantTranscript(clientCfg.greetingText, { source: 'cached_greeting' });
+    playout.generated('cached_greeting', pcm8.length);
     queuePcm8ToAsterisk(pcm8);
     flushOutboundTail();
     log('[GREETING]', `cached greeting queued voice=${selectedVoice || '-'} pcm24=${pcm24.length} pcm8=${pcm8.length}`);
@@ -2993,6 +2901,7 @@ const audioServer = net.createServer((socket) => {
 
   function flushPreSessionInput() {
     if (!sessionReady || !preSessionInputPcm24.length) return;
+    realtimeBufferedMs = preSessionInputBytes * 500 / CONFIG.modelSampleRate;
     for (const pcm24 of preSessionInputPcm24) {
       summary.pcm24BytesToOpenAI += pcm24.length;
       safeWsSend({
@@ -3331,7 +3240,7 @@ const audioServer = net.createServer((socket) => {
         const finalizeTimer = setTimeout(() => {
           const finalRawLog = totalTextSpeech;
           totalTextSpeech = "";
-          sendFinalCallLog(finalRawLog);
+          sendFinalCallLog(finalRawLog).catch((err) => logErr('[POSTCALL]', 'finalization failed: ' + err.message));
         }, Math.max(0, CONFIG.postCallLogFinalizeDelayMs));
         finalizeTimer.unref?.();
       } else {
@@ -3444,6 +3353,7 @@ const audioServer = net.createServer((socket) => {
         }
         sessionReady = true;
         inputOriginBytes = callerWav?.bytes;
+        summary.liveOriginMs = summary.callerFrames * CONFIG.asteriskFrameMs;
         summary.confirmedVoice = session.audio?.output?.voice || clientCfg.voice;
         summary.greetingSource = clientCfg.autoGreeting ? 'live' : null;
         log('[LIVE]', `session.started model=gpt-live-1.1 voice=${summary.confirmedVoice}`);
@@ -3597,6 +3507,7 @@ const audioServer = net.createServer((socket) => {
           break;
 
         case 'input_audio_buffer.speech_started': {
+          markRealtimeSpeech(evt.item_id, 'startMs', evt.audio_start_ms);
           const now = Date.now();
           const likelyEcho = now < assistantPlaybackUntil + CONFIG.bargeInEchoGuardMs;
           const strongMic = lastInputLevel >= CONFIG.forceBargeInPcmThreshold;
@@ -3616,6 +3527,7 @@ const audioServer = net.createServer((socket) => {
         }
 
         case 'input_audio_buffer.speech_stopped':
+          markRealtimeSpeech(evt.item_id, 'endMs', evt.audio_end_ms);
           log('[OA]', 'speech_stopped');
           break;
 
@@ -3679,6 +3591,7 @@ const audioServer = net.createServer((socket) => {
         }
 
         case 'conversation.item.input_audio_transcription.failed':
+          realtimeSpeech.delete(evt.item_id);
           logErr('[ASR]', JSON.stringify(evt));
           break;
 
@@ -3726,6 +3639,7 @@ const audioServer = net.createServer((socket) => {
 
           const pcm8 = downsample24to8(pcm24);
           if (pcm8.length) {
+            playout.generated(evt.response_id || currentResponseId, pcm8.length);
             queuePcm8ToAsterisk(pcm8);
           }
           break;

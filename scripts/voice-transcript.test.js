@@ -3,6 +3,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
+require('./voice-activity.test');
+require('./realtime-playout.test');
+require('./caller-evidence.test');
+require('./voice-timeline.test');
+
 const {
   buildCanonicalTranscript,
   findLikelyTranscriptionPromptLeak,

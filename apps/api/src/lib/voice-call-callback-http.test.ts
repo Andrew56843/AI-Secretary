@@ -6,6 +6,74 @@ import { env } from "../config.js";
 import { drainVoiceCallDeliveries, voiceInternalRouter } from "../routes/voice-internal.js";
 import { prisma } from "./prisma.js";
 
+test("unverified transcripts still finalize existing events and dispatch Telegram but cannot trigger calendar extraction", async (t) => {
+  const original = {
+    token: env.VOICE_SERVICE_TOKEN,
+    transaction: prisma.$transaction,
+    profile: prisma.assistantProfile.findUnique,
+    log: prisma.callLog.findUnique,
+    google: prisma.googleAccount.findUnique,
+    user: prisma.user.findUnique
+  };
+  const voiceToken = "test-only-calendar-callback-token-000000000000000";
+  const profile = { id: "profile-1", userId: "user-1", mode: CallDirection.INBOUND, prompt: "" };
+  let transactions = 0;
+  let calendarLookups = 0;
+  env.VOICE_SERVICE_TOKEN = voiceToken;
+  prisma.assistantProfile.findUnique = (async () => profile) as unknown as typeof original.profile;
+  prisma.callLog.findUnique = (async () => null) as unknown as typeof original.log;
+  prisma.user.findUnique = (async () => null) as unknown as typeof original.user;
+  prisma.googleAccount.findUnique = (async () => {
+    calendarLookups++;
+    // Both finalization and extraction check this account before any external request.
+    return null;
+  }) as unknown as typeof original.google;
+  prisma.$transaction = (async () => {
+    if (++transactions % 2 === 0) return null; // No pending Telegram delivery.
+    return { log: { id: "log-" + transactions, createdAt: new Date() }, created: true };
+  }) as unknown as typeof original.transaction;
+
+  const app = express();
+  app.use(express.json());
+  app.use("/internal/voice", voiceInternalRouter);
+  const server = app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await drainVoiceCallDeliveries();
+    env.VOICE_SERVICE_TOKEN = original.token;
+    prisma.$transaction = original.transaction;
+    prisma.assistantProfile.findUnique = original.profile;
+    prisma.callLog.findUnique = original.log;
+    prisma.googleAccount.findUnique = original.google;
+    prisma.user.findUnique = original.user;
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  for (const skipCalendarExtraction of [true, false, undefined, "false"]) {
+    transactions = calendarLookups = 0;
+    const response: Response = await fetch(`http://127.0.0.1:${address.port}/internal/voice/call/logs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-voice-service-token": voiceToken },
+      body: JSON.stringify({
+        callUuid: "call-" + typeof skipCalendarExtraction + "-" + String(skipCalendarExtraction),
+        assistantProfileId: profile.id, direction: profile.mode, customerPhone: "+79990000002",
+        status: CallStatus.SUCCESS, durationSeconds: 30, transcript: "User: Отмените запись.", skipCalendarExtraction
+      }),
+      signal: AbortSignal.timeout(2000)
+    });
+    await drainVoiceCallDeliveries();
+    if (typeof skipCalendarExtraction === "string") {
+      assert.equal(response.status, 400);
+      assert.equal(transactions, 0);
+      continue;
+    }
+    assert.equal(response.status, 201);
+    assert.equal(transactions, 2, "persistence and Telegram dispatch should both run");
+    assert.equal(calendarLookups, skipCalendarExtraction ? 1 : 2);
+  }
+});
+
 test("callbacks respond immediately while shutdown drains existing, late and failed Telegram tasks safely", async (t) => {
   const original = {
     token: env.VOICE_SERVICE_TOKEN,

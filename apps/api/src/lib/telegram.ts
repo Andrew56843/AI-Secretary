@@ -13,6 +13,8 @@ const MAX_CAPTION_LENGTH = 900;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 export const TELEGRAM_DELIVERY_STALE_MS = 120_000;
 const MAX_PRECONNECT_ATTEMPTS = 2;
+const CONNECT_TIMEOUT_MS = 8_000;
+const ATTEMPT_TIMEOUT_MS = 30_000;
 const CONNECTOR_RETRY_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN", "ETIMEDOUT"]);
 const SAFE_ERROR_CODES = new Set([...CONNECTOR_RETRY_CODES, "ENOTFOUND", "EPIPE", "EPROTO", "ECONNABORTED", "EACCES", "ABORT_ERR", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_STREAM_PREMATURE_CLOSE", "ERR_SOCKET_CLOSED"]);
 const FAILURE_PHASES = new Set(["configuration", "connect", "request", "timeout", "response", "response_aborted", "response_error", "response_oversized", "response_json", "telegram", "send", "claim", "persistence"]);
@@ -57,6 +59,8 @@ type TelegramHttpResponse = {
 
 function safeErrorCode(error: unknown) {
   const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  // The SOCKS connector's handshake timeout has no errno.
+  if (code == null && error instanceof Error && error.message === "Proxy connection timed out") return "ETIMEDOUT";
   return typeof code === "string" && SAFE_ERROR_CODES.has(code) ? code : undefined;
 }
 
@@ -174,6 +178,7 @@ function requestTelegramAttempt(method: string, body: Buffer, contentType: strin
     let responseStarted = false;
     let httpStatus: number | undefined;
     let request: http.ClientRequest | undefined;
+    let connectDeadline: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const diagnostics = (phase: string, error?: unknown): TelegramFailureDiagnostics => ({
       phase, method, attempt, socketAssigned, requestFinished, responseStarted,
@@ -183,11 +188,13 @@ function requestTelegramAttempt(method: string, body: Buffer, contentType: strin
     const fail = (phase: string, error?: unknown) => {
       if (settled) return;
       settled = true;
+      clearTimeout(connectDeadline);
       clearTimeout(deadline);
       socketAssigned ||= Boolean(request?.socket);
       requestFinished ||= request?.writableFinished === true;
       const code = safeErrorCode(error);
-      const retryable = phase === "connect" && !socketAssigned && !requestFinished && !responseStarted && Boolean(code && CONNECTOR_RETRY_CODES.has(code));
+      const beforeSend = !socketAssigned && !requestFinished && !responseStarted;
+      const retryable = beforeSend && (phase === "timeout" || (phase === "connect" && Boolean(code && CONNECTOR_RETRY_CODES.has(code))));
       request?.destroy();
       reject(new TelegramDeliveryError("UNKNOWN", "Telegram delivery result is unknown; automatic resend is disabled", diagnostics(phase, error), retryable));
     };
@@ -201,7 +208,7 @@ function requestTelegramAttempt(method: string, body: Buffer, contentType: strin
           "Content-Type": contentType,
           "Content-Length": body.length
         },
-        timeout: 30_000
+        timeout: ATTEMPT_TIMEOUT_MS
       },
       (response) => {
         responseStarted = true;
@@ -228,21 +235,32 @@ function requestTelegramAttempt(method: string, body: Buffer, contentType: strin
             return;
           }
           settled = true;
+          clearTimeout(connectDeadline);
           clearTimeout(deadline);
           resolve({ statusCode: response.statusCode ?? 0, payload, diagnostics: diagnostics("telegram") });
         });
       }
     );
 
-      deadline = setTimeout(() => { fail("timeout"); request?.destroy(); }, 30_000);
-      request.on("socket", () => { socketAssigned = true; });
+      deadline = setTimeout(() => fail("timeout"), ATTEMPT_TIMEOUT_MS);
+      connectDeadline = setTimeout(() => fail("timeout"), CONNECT_TIMEOUT_MS);
+      // Do not queue a POST while an async proxy agent is negotiating a tunnel.
+      // Even if it hands us a late socket after the deadline, no body can escape.
+      request.once("socket", () => {
+        if (settled || !request) return;
+        socketAssigned = true;
+        clearTimeout(connectDeadline);
+        try {
+          request.end(body);
+        } catch (error) {
+          fail("request", error);
+        }
+      });
       request.on("finish", () => { requestFinished = true; });
-      request.on("timeout", () => { fail("timeout"); request?.destroy(); });
+      request.on("timeout", () => fail("timeout"));
       request.on("error", (error) => fail(socketAssigned || requestFinished || responseStarted ? "request" : "connect", error));
-      request.end(body);
     } catch (error) {
       fail(socketAssigned || requestFinished || responseStarted ? "request" : "connect", error);
-      request?.destroy();
     }
   });
 }

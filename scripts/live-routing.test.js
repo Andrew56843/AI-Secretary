@@ -11,7 +11,8 @@ const { createLiveNameCheck } = require('../live-caller-name');
 const { canForwardCall } = require('../voice-forwarding');
 const { createVoiceLeveler } = require('../voice-level');
 const { createDownsampler24kTo8k } = require('../audio-resampling');
-const { reconcileCallerNames, sanitizeRealtimeTranscript, stripSpeechMarkup } = require('../voice-transcript');
+const { stripSpeechMarkup } = require('../voice-transcript');
+const { anchorTranscript, completeTranscript } = require('../voice-timeline');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8').replace(/\r\n/g, '\n');
 
@@ -41,7 +42,7 @@ function liveFixture({ userId = 'owner', profileId = 'profile', forwarding = fal
   const timers = [];
   const context = {
     Buffer, Date: { now: () => time },
-    CONFIG: { openAiApiKey: 'local-test', liveBackendModel: 'test-backend', wsCloseAfterNoSessionMs: 1000 },
+    CONFIG: { openAiApiKey: 'local-test', liveBackendModel: 'test-backend', wsCloseAfterNoSessionMs: 1000, asteriskFrameMs: 20 },
     clientCfg: { realtimeModel: 'gpt-live-1.1', userId, assistantProfileId: profileId, voice, autoGreeting: true, greetingText: 'Hello.', forwardingEnabled: forwarding, forwardingOnComplete, forwardingOnStalemate },
     meta: { platformProfile: { forwardingEnabled: forwarding } },
     closed: false, redirectRequested: false, sessionReady: false,
@@ -558,13 +559,14 @@ test('pending backend work blocks completion and input loss is bounded by the re
 
 test('missing native user captions still invoke caller-only audio recovery for Live but preserve Realtime fallback', async () => {
   const statsCode = section('function getRawTranscriptStats(', '\nasync function buildProcessedCallLog(');
-  const finalLogCode = section('  function sendFinalCallLog(', '\n  function appendTalkFrame(');
+  const finalLogCode = section('  async function sendFinalCallLog(', '\n  function appendTalkFrame(');
+  const hello = [{ role: 'assistant', text: 'Hello.', startMs: 20, endMs: 100 }];
   for (const live of [false, true]) {
     const processed = [], saved = [];
     const context = {
       CONFIG: { postCallLogMinRawTurns: 2 }, path,
       clientCfg: {}, isLiveCall: () => live, getCallTranscriptHeader: () => 'call in +79990000001 end',
-      sanitizeRealtimeTranscript,
+      anchorTranscript, liveTranscript: { getTurns: () => hello }, getRealtimeTurns: () => hello,
       summary: { turns: {}, logs: {}, callerFrames: 5, recordings: { caller: 'caller_8k.wav' } },
       sessionDir: 'local-records', realtimeTranscriptTextPath: null, processedTranscriptPath: null,
       callerAudioTranscriptPath: null, diarizedTranscriptPath: null, diarizedTranscriptJsonPath: null,
@@ -574,8 +576,7 @@ test('missing native user captions still invoke caller-only audio recovery for L
       buildProcessedCallLog: async (raw, options) => { processed.push({ raw, options }); return 'Assi: Hello.\nUser: Recovered answer.'; },
     };
     const finalize = vm.runInNewContext(`${statsCode}\n${finalLogCode}\nsendFinalCallLog`, context);
-    finalize('Assi: Hello.');
-    await new Promise(setImmediate);
+    await finalize('Assi: Hello.');
     assert.equal(processed.length, live ? 1 : 0);
     assert.equal(saved.length, 1);
     if (live) {
@@ -594,19 +595,62 @@ test('native Live recovery uses caller-only audio and skips mixed diarization wi
     let callerRequests = 0, mixedRequests = 0;
     const processLog = vm.runInNewContext(`${processingCode}\nbuildProcessedCallLog`, {
       CONFIG: { postCallLogEnabled: true, postCallAudioTranscriptionEnabled: true, postCallDiarizationEnabled: true },
-      DEFAULT_TRANSCRIPTION_PROMPT: '', POST_CALL_LOG_SYSTEM_PROMPT: '',
+      DEFAULT_TRANSCRIPTION_PROMPT: '', completeTranscript,
       openAiTranscribeWav: async () => { callerRequests += 1; return 'Recovered caller answer.'; },
       openAiTranscribeDiarizedWav: async () => { mixedRequests += 1; return { segments: [] }; },
-      formatDiarizedTranscript: () => ({ text: '', assistantScore: 0 }), reconcileCallerNames,
-      buildPostCallLogUserPrompt: () => 'Local fixture prompt.',
-      openAiPostJson: async () => ({ choices: [{ message: { content: '{"userTurns":[]}' } }] }),
-      buildCanonicalTranscript: (raw, _response, caller) => `${raw}\nUser: ${caller}`,
+      formatDiarizedTranscript: () => ({ text: '', assistantScore: 0 }),
       log: () => {}, logErr: () => {},
     });
-    const result = await processLog('Assi: Hello.', { nativeLiveTranscript: live, callerWavPath: 'caller.wav', conversationWavPath: 'mixed.wav' });
+    const timeline = anchorTranscript({
+      turns: [{ role: 'assistant', text: 'Hello.', startMs: 0, endMs: 400 }],
+      activity: { assistant: [{ startMs: 0, endMs: 400 }], user: [{ startMs: 950, endMs: 2050 }], durationMs: 2100 },
+    });
+    const result = await processLog(timeline.text, { timeline, nativeLiveTranscript: live, callerWavPath: 'caller.wav', conversationWavPath: 'mixed.wav' });
     assert.equal(callerRequests, 1);
     assert.equal(mixedRequests, live ? 0 : 1);
     assert.match(result, /User: Recovered caller answer\./);
+  }
+});
+
+test('one API callback contains the same final transcript as the file, with uncertain automation blocked', async () => {
+  const methods = [
+    section('function getRawTranscriptStats(', '\nfunction normalizeAssistantText('),
+    section('  async function persistPlatformCallLog(', '\n  function appendTalkFrame('),
+    'sendFinalCallLog',
+  ].join('\n');
+  for (const live of [true, false]) {
+    const calls = [];
+    const files = new Map();
+    const turns = [
+      { role: 'user', text: 'Да.', startMs: 1800, endMs: 2100 },
+      { role: 'assistant', text: '<say>Отменить?</say>', startMs: 100, endMs: 1100 },
+    ];
+    const finish = vm.runInNewContext(methods, {
+      CONFIG: { postCallLogMinRawTurns: 2, postCallLogEnabled: true, postCallAudioTranscriptionEnabled: true, postCallAudioMaxBytes: 50000 },
+      DEFAULT_TRANSCRIPTION_PROMPT: '', clientCfg: { assistantProfileId: 'owner' },
+      meta: {}, uuidHex: 'call', nowIso: () => 'now', redirectRequested: false, path,
+      getCompletedCallSeconds: () => 3, isLiveCall: () => live, getCallTranscriptHeader: () => 'call end',
+      anchorTranscript, completeTranscript, liveTranscript: { getTurns: () => turns }, getRealtimeTurns: () => turns,
+      summary: { platform: {}, durationMs: 3000, turns: {}, logs: {}, callerFrames: 150, recordings: { caller: 'caller.wav', talk: 'stereo.wav' } },
+      sessionDir: 'records', realtimeTranscriptTextPath: 'raw', processedTranscriptPath: 'final',
+      callerAudioTranscriptPath: null, diarizedTranscriptPath: null, diarizedTranscriptJsonPath: null,
+      fs: {
+        promises: { stat: async () => ({ size: 96044 }), readFile: async () => 'two tracks' },
+        writeFileSync: (file, data) => files.set(file, data.trim()),
+      },
+      getSpeechActivity: () => ({
+        assistant: [{ startMs: 100, endMs: 1100 }], user: [{ startMs: 1800, endMs: 2100 }], durationMs: 3000,
+      }),
+      openAiTranscribeWav: async () => 'Нет.',
+      sendPlatformCallLog: async (payload) => { calls.push(payload); return { log: { id: 'log' } }; },
+      log() {}, logErr: assert.fail, persistMeta() {},
+    });
+    await finish('User: Да.\nAssi: <say>Отменить?</say>');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].transcript, 'call end\nAssi: Отменить?\nUser: [неразборчиво]');
+    assert.equal(calls[0].transcript, files.get('final'));
+    assert.equal(calls[0].skipCalendarExtraction, true);
+    assert.match(files.get('raw'), /User: Да/);
   }
 });
 

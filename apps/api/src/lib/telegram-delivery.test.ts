@@ -211,6 +211,7 @@ test("real transport classifies explicit rejection separately from ambiguous HTT
             });
           },
         });
+        queueMicrotask(() => req.emit("socket", new EventEmitter()));
         return req;
       }) as unknown as typeof https.request;
       t.mock.method(https, "request", request);
@@ -223,23 +224,28 @@ test("real transport classifies explicit rejection separately from ambiguous HTT
   }
 });
 
-test("the absolute transport deadline terminates an otherwise silent request", async (t) => {
+test("the absolute transport deadline terminates a silent post-socket request without retry", async (t) => {
   const f = fixture(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let started!: () => void;
   const requested = new Promise<void>((resolve) => { started = resolve; });
   let destroyed = false;
+  let sends = 0;
   t.mock.method(https, "request", (() => {
     const req = Object.assign(new EventEmitter(), {
-      end() { started(); },
+      end() { sends++; started(); },
       destroy() { destroyed = true; return req; },
     });
+    queueMicrotask(() => req.emit("socket", new EventEmitter()));
     return req;
   }) as unknown as typeof https.request);
   const attempt = deliverTelegramTranscript("call-1");
   await requested;
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(29_999);
+  assert.equal(destroyed, false, "connection deadline must not cut off a pending response");
+  t.mock.timers.tick(1);
   await attempt;
+  assert.equal(sends, 1);
   assert.equal(destroyed, true);
   assert.equal(f.rows[0]!.status, TranscriptDeliveryStatus.UNKNOWN);
 });

@@ -22,8 +22,9 @@ type DeliveryRow = {
 };
 
 type TransportStep = {
-  event: "error" | "timeout" | "response" | "aborted";
+  event: "error" | "timeout" | "response" | "aborted" | "silent";
   code?: string;
+  message?: string;
   socket?: boolean;
   finished?: boolean;
   responseStarted?: boolean;
@@ -79,15 +80,17 @@ function fixture(t: TestContext, transcript = PRIVATE_BODY) {
 function mockTransport(t: TestContext, steps: TransportStep[]) {
   let requests = 0;
   const bodies: Buffer[] = [];
-  const requestStates: Array<{ destroyed: boolean }> = [];
+  const requestStates: Array<EventEmitter & { destroyed: boolean }> = [];
+  const agents: unknown[] = [];
   t.mock.method(https, "request", ((_url: unknown, options: {
-    timeout: number; headers: Record<string, unknown>;
+    timeout: number; headers: Record<string, unknown>; agent?: unknown;
   }, callback: (response: unknown) => void) => {
     if (requests > 0) {
       assert.equal(requestStates[requests - 1]?.destroyed, true, "discard the previous request before retrying");
     }
     const step = steps[requests];
     requests += 1;
+    agents.push(options.agent);
     assert.ok(step, "transport must not make an unplanned additional attempt");
     assert.equal(options.timeout, 30_000);
     const request = Object.assign(new EventEmitter(), {
@@ -99,36 +102,37 @@ function mockTransport(t: TestContext, steps: TransportStep[]) {
         assert.ok(Buffer.isBuffer(body));
         assert.equal(options.headers["Content-Length"], body.length);
         bodies.push(body);
-        queueMicrotask(() => {
-          if (step.socket) {
-            request.socket = new EventEmitter();
-            request.emit("socket", request.socket);
-          }
-          if (step.finished) {
-            request.writableFinished = true;
-            request.emit("finish");
-          }
-          const response = Object.assign(new EventEmitter(), {
-            statusCode: step.httpStatus ?? 200,
-            destroy() { response.emit("aborted"); return response; }
-          });
-          if (step.responseStarted) callback(response);
-          if (step.event === "error") {
-            request.emit("error", Object.assign(new Error(PRIVATE_ERROR), { code: step.code }));
-            return;
-          }
-          if (step.event === "timeout") { request.emit("timeout"); return; }
-          if (!step.responseStarted) callback(response);
-          if (step.event === "aborted") { response.emit("aborted"); return; }
-          response.emit("data", Buffer.from(step.responseBody ?? '{"ok":true}', "utf8"));
-          response.emit("end");
-        });
       }
     });
     requestStates.push(request);
+    queueMicrotask(() => {
+      if (step.socket) {
+        request.socket = new EventEmitter();
+        request.emit("socket", request.socket);
+      }
+      if (step.finished) {
+        request.writableFinished = true;
+        request.emit("finish");
+      }
+      if (step.event === "silent") return;
+      const response = Object.assign(new EventEmitter(), {
+        statusCode: step.httpStatus ?? 200,
+        destroy() { response.emit("aborted"); return response; }
+      });
+      if (step.responseStarted) callback(response);
+      if (step.event === "error") {
+        request.emit("error", Object.assign(new Error(step.message ?? PRIVATE_ERROR), { code: step.code }));
+        return;
+      }
+      if (step.event === "timeout") { request.emit("timeout"); return; }
+      if (!step.responseStarted) callback(response);
+      if (step.event === "aborted") { response.emit("aborted"); return; }
+      response.emit("data", Buffer.from(step.responseBody ?? '{"ok":true}', "utf8"));
+      response.emit("end");
+    });
     return request;
   }) as unknown as typeof https.request);
-  return { get requests() { return requests; }, bodies };
+  return { get requests() { return requests; }, bodies, agents, requestStates };
 }
 
 function assertSafeWarnings(warnings: unknown[][]) {
@@ -175,7 +179,8 @@ test("an allowlisted connector failure retries once only before any socket, fini
       assert.equal(transport.requests, 2);
       assert.equal(f.row.status, TranscriptDeliveryStatus.SENT);
       assert.equal(f.row.claimToken, null);
-      assert.deepEqual(transport.bodies[0], transport.bodies[1]);
+      assert.equal(transport.bodies.length, 1);
+      assert.ok(transport.bodies[0]?.includes(PRIVATE_BODY));
       assertSafeWarnings(f.warnings);
       assert.equal(f.warnings.filter(([prefix]) => prefix === "[TELEGRAM] delivery failed").length, 0);
       await deliverTelegramTranscript("transport-call");
@@ -215,7 +220,8 @@ test("socket assignment, request finish, response start and unrecognized failure
     { name: "generic error", step: { event: "error" }, expected: [false, false, false] },
     { name: "unrecognized errno", step: { event: "error", code: "EPROTO" }, expected: [false, false, false] },
     { name: "unsafe errno", step: { event: "error", code: PRIVATE_PROXY }, expected: [false, false, false] },
-    { name: "timeout before socket", step: { event: "timeout" }, expected: [false, false, false] },
+    { name: "timeout after finish", step: { event: "timeout", finished: true }, expected: [false, true, false] },
+    { name: "timeout after response", step: { event: "timeout", responseStarted: true }, expected: [false, false, true] },
     { name: "timeout after socket", step: { event: "timeout", socket: true }, expected: [true, false, false] }
   ] as const) {
     await t.test(input.name, async (t) => {
@@ -285,33 +291,77 @@ test("long UTF-8 documents receive the same safe diagnostic and no-retry guarant
   assert.equal(transport.requests, 1);
 });
 
-test("the absolute deadline never retries an unassigned silent request", async (t) => {
+test("timeouts before socket assignment retry once, including a SOCKS timeout without errno", async (t) => {
+  for (const step of [
+    { event: "timeout" },
+    { event: "error", message: "Proxy connection timed out" }
+  ] as const) {
+    await t.test(step.event, async (t) => {
+      const f = fixture(t);
+      const transport = mockTransport(t, [step, { event: "response", socket: true, finished: true }]);
+      await deliverTelegramTranscript("transport-call");
+      assert.equal(transport.requests, 2);
+      assert.equal(transport.bodies.length, 1);
+      assert.equal(f.row.status, TranscriptDeliveryStatus.SENT);
+      assert.equal(f.warnings.length, 1);
+      assert.equal(f.warnings[0]?.[0], "[TELEGRAM] retrying before send");
+      assertSafeWarnings(f.warnings);
+    });
+  }
+});
+
+test("a stalled proxy cannot send a late duplicate after a successful retry", async (t) => {
+  const f = fixture(t, PRIVATE_BODY.repeat(80));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const transport = mockTransport(t, [
+    { event: "silent" },
+    { event: "response", socket: true, finished: true }
+  ]);
+  const delivery = deliverTelegramTranscript("transport-call");
+  await new Promise(setImmediate);
+  t.mock.timers.tick(7_999);
+  assert.equal(transport.requests, 1);
+  assert.equal(transport.bodies.length, 0);
+  t.mock.timers.tick(1);
+  await delivery;
+  assert.equal(transport.requests, 2);
+  assert.equal(transport.agents[0], transport.agents[1]);
+  assert.equal(transport.requestStates[0]!.destroyed, true);
+  transport.requestStates[0]!.emit("socket", new EventEmitter());
+  transport.requestStates[0]!.emit("error", new Error(PRIVATE_ERROR));
+  assert.equal(transport.bodies.length, 1);
+  assert.ok(transport.bodies[0]?.includes(PRIVATE_BODY));
+  assert.equal(f.row.status, TranscriptDeliveryStatus.SENT);
+  assert.equal(f.warnings.length, 1);
+  assertSafeWarnings(f.warnings);
+  await deliverTelegramTranscript("transport-call");
+  assert.equal(transport.requests, 2);
+});
+
+test("two stalled attempts terminate the claim without sending a body or replaying it later", async (t) => {
   const f = fixture(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  let requests = 0;
-  let destroyed = false;
-  let started!: () => void;
-  const requested = new Promise<void>((resolve) => { started = resolve; });
-  t.mock.method(https, "request", (() => {
-    requests += 1;
-    const request = Object.assign(new EventEmitter(), {
-      destroy() { destroyed = true; return request; },
-      end() { started(); }
-    });
-    return request;
-  }) as unknown as typeof https.request);
+  const transport = mockTransport(t, [{ event: "silent" }, { event: "silent" }]);
   const delivery = deliverTelegramTranscript("transport-call");
-  await requested;
-  t.mock.timers.tick(30_000);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(8_000);
+  await new Promise(setImmediate);
+  assert.equal(transport.requests, 2);
+  t.mock.timers.tick(8_000);
   await delivery;
-  assert.equal(requests, 1);
-  assert.equal(destroyed, true);
+  assert.ok(transport.requestStates.every((request) => request.destroyed));
+  for (const request of transport.requestStates) request.emit("socket", new EventEmitter());
+  assert.equal(transport.bodies.length, 0);
   assert.equal(f.row.status, TranscriptDeliveryStatus.UNKNOWN);
+  assert.equal(f.row.claimToken, null);
   const details = finalDiagnostics(f.warnings);
-  assert.equal(details.attempt, 1);
+  assert.equal(details.phase, "timeout");
+  assert.equal(details.attempt, 2);
   assert.equal(details.socketAssigned, false);
   assert.equal(details.requestFinished, false);
   assert.equal(details.responseStarted, false);
+  await deliverTelegramTranscript("transport-call");
+  assert.equal(transport.requests, 2);
 });
 
 test("delivery errors expose structured diagnostics without logging their private message", async (t) => {

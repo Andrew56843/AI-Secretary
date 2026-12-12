@@ -83,6 +83,7 @@ const createCallLogSchema = z.object({
   durationSeconds: z.number().int().nonnegative().max(24 * 60 * 60),
   summary: z.string().trim().max(2000).optional(),
   transcript: z.string().trim().max(100_000).optional(),
+  skipCalendarExtraction: z.boolean().optional(),
   recordingUrl: z.string().trim().max(2048).optional()
 });
 
@@ -431,6 +432,7 @@ function scheduleCalendarAutomation(input: {
   customerPhone: string;
   direction: CallDirection;
   transcript?: string | null;
+  skipCalendarExtraction?: boolean;
   createdAt: Date;
   assistantPrompt?: string | null;
 }) {
@@ -446,6 +448,10 @@ function scheduleCalendarAutomation(input: {
       : 0;
     if (finalizedEvents > 0) {
       return { status: "finalized", updatedEvents: finalizedEvents };
+    }
+    // Keep an existing event's transcript, but never infer a new action from uncertain speech.
+    if (input.skipCalendarExtraction) {
+      return { status: "skipped", reason: "UNVERIFIED_TRANSCRIPT" };
     }
     return maybeSyncCalendarFromCallLog(input);
   })()
@@ -1240,6 +1246,7 @@ voiceInternalRouter.post("/call/logs", requireVoiceService, async (req, res) => 
         customerPhone,
         direction,
         transcript: payload.transcript,
+        skipCalendarExtraction: payload.skipCalendarExtraction,
         createdAt: result.log.createdAt,
         assistantPrompt: profile.prompt
       });

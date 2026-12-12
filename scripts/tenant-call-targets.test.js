@@ -12,7 +12,7 @@ function extractFunction(name, nextName) {
   const start = source.indexOf(`function ${name}(`);
   const end = source.indexOf(`function ${nextName}(`, start);
   assert.ok(start >= 0 && end > start, `Missing function ${name}`);
-  return source.slice(start, end).trim();
+  return source.slice(start, end).trim().replace(/\s+async$/, '');
 }
 
 function telegramHarness() {
